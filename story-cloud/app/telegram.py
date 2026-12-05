@@ -630,11 +630,34 @@ class TelegramGateway:
                 stories.append({'id':item.id,'expires':expires,'has_reaction':bool(getattr(item,'sent_reaction',None))})
         return stories
 
+    async def story_candidates(self, people):
+        """A read-only compact check; unknown results fall back to full story reads."""
+        if not people:
+            return {}
+        client = await self.client_for_account()
+        try:
+            result = await client(functions.stories.GetPeerMaxIDsRequest(id=[self.peer(p) for p in people]))
+        except (errors.PeerIdInvalidError, errors.UserIdInvalidError):
+            return {}
+        if not isinstance(result, list) or len(result) != len(people):
+            return {}
+        candidates = {}
+        for person, summary in zip(people, result):
+            # Support the integer summaries of earlier negotiated API layers too.
+            if type(summary) is int and summary >= 0:
+                candidates[person['user_id']] = summary > 0
+            elif isinstance(summary, types.RecentStory):
+                candidates[person['user_id']] = bool(summary.live or summary.max_id)
+        return candidates
+
     async def register_views(self, person, story_ids):
         client = await self.client_for_account()
-        # This RPC registers a view. Local persistence prevents deliberate repeat views.
-        accepted = await client(functions.stories.IncrementStoryViewsRequest(peer=self.peer(person),id=story_ids))
-        if not accepted:
+        # Active stories follow the official clients' mark-as-read path. The
+        # result is Vector<int>, including [], rather than the Bool returned by
+        # incrementStoryViews (used by clients for expired profile stories).
+        # The durable caller records all attempted IDs before this effect.
+        accepted = await client(functions.stories.ReadStoriesRequest(peer=self.peer(person),max_id=max(story_ids)))
+        if not isinstance(accepted, list) or any(type(value) is not int for value in accepted):
             raise ViewNotConfirmedError('Telegram не подтвердил регистрацию просмотров. Они не включены в счётчик.')
         return True
 

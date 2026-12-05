@@ -17,15 +17,16 @@ def start(client,db,config):
 
 
 @pytest.mark.asyncio
-async def test_stream_views_five_before_next_page_and_drains_last_batch(setup):
+async def test_stream_views_each_author_immediately_without_a_second_story_read(setup):
     client,db,gateway,worker,config=setup
     jid=start(client,db,config)
-    trace=[];positive={str(i) for i in [10001,10003,10007,10012,10020,10030,10031]}
+    trace=[];positive={str(i) for i in [10001,10003,10007,10012,10020,10130,10131]}
     async def gather(ref,mode,cursor,limit):
-        trace.append(('page',cursor));assert limit<=25
-        end=min(10038,10000+cursor+limit)
-        return Page([gateway.person(uid) for uid in range(10000+cursor,end)],end-10000,end==10038,'Test group')
+        trace.append(('page',cursor));assert limit<=100
+        end=min(10138,10000+cursor+limit)
+        return Page([gateway.person(uid) for uid in range(10000+cursor,end)],end-10000,end==10138,'Test group')
     async def stories(person):
+        trace.append(('check',person['user_id']))
         return [{'id':7,'expires':now()+3600}] if person['user_id'] in positive else []
     original=gateway.register_views
     async def register(person,ids):
@@ -33,17 +34,19 @@ async def test_stream_views_five_before_next_page_and_drains_last_batch(setup):
         return await original(person,ids)
     gateway.gather=gather;gateway.stories=stories;gateway.register_views=register
     highwater=0
-    for _ in range(180):
+    for _ in range(220):
         await tick(db,worker)
         highwater=max(highwater,db.one('SELECT COUNT(*) n FROM people')['n'])
         if db.job(jid)['status']=='done':break
     job=db.job(jid)
     assert job['status']=='done'
-    assert (job['collected'],job['checked'],job['found'],job['viewed'],job['viewed_users'],job['reacted'])==(38,38,7,7,7,7)
-    second=trace.index(('page',25))
+    assert (job['collected'],job['checked'],job['found'],job['viewed'],job['viewed_users'],job['reacted'])==(138,138,7,7,7,7)
+    second=trace.index(('page',100))
     assert len([r for r in trace[:second] if r[0]=='view'])==5
+    assert trace.index(('view','10001'))<trace.index(('check','10003'))
+    assert sum(r==('check','10001') for r in trace)==1
     assert {uid for uid,_ in gateway.calls}==positive
-    assert highwater<=29
+    assert highwater<=100
     assert db.one('SELECT COUNT(*) n FROM people')['n']==0
     assert db.one('SELECT COUNT(*) n FROM masslook_seen')['n']==0
     assert db.one('SELECT COUNT(*) n FROM job_people')['n']==0
@@ -59,12 +62,12 @@ async def test_negative_acknowledgement_does_not_create_view_or_reaction(setup,a
     gateway.register_views=register
     for _ in range(12):
         await tick(db,worker)
-        if db.job(jid)['status']=='paused':break
+        if db.job(jid)['status']=='done':break
     job=db.job(jid)
-    assert job['status']=='paused' and job['viewed']==0 and job['viewed_users']==0
+    assert job['status']=='done' and job['viewed']==0 and job['viewed_users']==0
     assert job['unconfirmed']==1
     assert db.one('SELECT COUNT(*) n FROM views')['n']==0
-    assert db.one('SELECT COUNT(*) n FROM view_attempts')['n']==0
+    assert db.one('SELECT COUNT(*) n FROM view_attempts')['n']==1
     assert gateway.reactions==[]
 
 
@@ -78,11 +81,11 @@ async def test_uncertain_result_is_visible_but_never_counted_or_retried(setup):
     gateway.register_views=register
     for _ in range(12):
         await tick(db,worker)
-        if db.job(jid)['status']=='paused':break
+        if db.job(jid)['unconfirmed']:break
     row=client.get('/api/people').json()['people'][0]
     assert row['viewed_count']==0 and row['unconfirmed_count']==1
     assert db.job(jid)['viewed']==0
-    assert client.post('/api/jobs/'+jid+'/control',json={'action':'resume'}).status_code==200
+    assert db.job(jid)['status']=='waiting' and db.job(jid)['next_run']>now()
     for _ in range(12):await tick(db,worker)
     assert len(gateway.calls)==1
     assert db.job(jid)['status']=='done' and db.job(jid)['viewed']==0
@@ -120,7 +123,8 @@ def test_only_one_masslook_chat_per_account_runs_while_batch_waits(setup):
     db.update_job(first,next_run=now()+200,status='waiting')
     assert db.claim() is None
     db.update_job(first,status='paused',next_run=0)
-    assert db.claim() is None
+    assert db.claim()==second
+    db.update_job(second,status='queued')
     db.update_job(first,status='done')
     assert db.claim()==second
 
@@ -136,7 +140,8 @@ async def test_cancel_cleans_transient_people_but_keeps_manual_selection(setup):
     assert db.one('SELECT is_transient FROM people WHERE user_id=?',('11111',))['is_transient']==0
     assert db.one('SELECT COUNT(*) n FROM people')['n']==1
     for _ in range(8):await tick(db,worker)
-    assert db.job(queued.json()['id'])['viewed']==1
+    assert db.job(queued.json()['id'])['viewed']==0
+    assert db.one('SELECT COUNT(*) n FROM views')['n']==1
 
 
 @pytest.mark.asyncio
@@ -165,22 +170,27 @@ async def test_reported_4600_people_and_55_authors_are_counted_without_a_large_a
             yield c
     monkeypatch.setattr(db,'connect',fast_connection)
     positive={str(10000+i*83) for i in range(55)}
+    full_reads=[];pages=[]
     async def gather(ref,mode,cursor,limit):
+        pages.append(cursor)
         end=min(4600,cursor+limit)
         return Page([gateway.person(10000+i) for i in range(cursor,end)],end,end==4600,'Synthetic 4600')
     async def stories(person):
+        full_reads.append(person['user_id'])
         return [{'id':7,'expires':now()+3600}] if person['user_id'] in positive else []
-    gateway.gather=gather;gateway.stories=stories
+    async def candidates(people):return {p['user_id']:p['user_id'] in positive for p in people}
+    gateway.gather=gather;gateway.stories=stories;gateway.story_candidates=candidates
     with original() as keeper:
         keeper.execute('SELECT COUNT(*) FROM jobs').fetchone()
         highwater=0
-        for _ in range(5700):
+        for _ in range(500):
             await tick(db,worker)
             highwater=max(highwater,db.one('SELECT COUNT(*) n FROM people')['n'])
             if db.job(jid)['status']=='done':break
         job=db.job(jid)
         assert (job['status'],job['collected'],job['checked'],job['found'],job['viewed'],job['viewed_users'])==('done',4600,4600,55,55,55)
-        assert len(gateway.calls)==55 and highwater<=29
+        assert len(gateway.calls)==55 and highwater<=2
+        assert len(full_reads)==55 and len(pages)==46
         assert db.one('SELECT COUNT(*) n FROM people')['n']==0
 
 @pytest.mark.asyncio

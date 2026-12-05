@@ -119,9 +119,9 @@ def control_import(db,import_id,action):
             raise SourceStoreError('Сначала подключите аккаунт.',409)
         members='id IN (SELECT job_id FROM source_import_jobs WHERE import_id=?)'
         if action=='pause':
-            changed=c.execute(f"UPDATE jobs SET status='paused',message='Импорт приостановлен пользователем.',updated_at=? WHERE {members} AND status IN ('queued','running','waiting')",(now(),import_id)).rowcount
+            changed=c.execute(f"UPDATE jobs SET status='paused',pause_reason='manual',message='Импорт приостановлен пользователем.',updated_at=? WHERE {members} AND status IN ('queued','running','waiting')",(now(),import_id)).rowcount
         elif action=='cancel':
-            changed=c.execute(f"UPDATE jobs SET status='cancelled',message='Импорт остановлен пользователем.',updated_at=? WHERE {members} AND status IN ('queued','running','waiting','paused','failed')",(now(),import_id)).rowcount
+            changed=c.execute(f"UPDATE jobs SET status='cancelled',pause_reason='manual',message='Импорт остановлен пользователем.',updated_at=? WHERE {members} AND status IN ('queued','running','waiting','paused','failed')",(now(),import_id)).rowcount
         else:
             wait=c.execute("SELECT value FROM runtime WHERE key='telegram_wait_until'").fetchone()
             deadline=wait['value'] if wait else 0

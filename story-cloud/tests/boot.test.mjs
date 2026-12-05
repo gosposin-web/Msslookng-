@@ -647,3 +647,68 @@ test('An earlier fifteen-account server remains usable while new server controls
  assert.doesNotMatch(html,/name='post_links'|data-action='check-username'/);
  assert.equal(h.intervals.size,1);
 });
+
+function taskState(slot=1){return {...scopedState(slot),task_version:3,masslook_tasks:[{id:'task-'+slot,name:'Список '+slot,filename:'own-'+slot+'.txt',total:200,status:'queued',queued:200,done:0,checked:123,found:2,viewed:1,reacted:1,unconfirmed:1,current_chat:'@own_group_'+slot}]};}
+function taskNormal(p,o){if(p==='/api/state')return json(taskState(Number(o.headers['X-Story-Account'])));return scopedNormal(p,o);}
+
+test('Task workspace shows each file separately and the creation form is phone friendly',async()=>{
+ const h=await harness((p,_,o)=>taskNormal(p,o));
+ assert.match(h.elements['#app'].innerHTML,/Список 1/);assert.match(h.elements['#app'].innerHTML,/own-1\.txt/);
+ await h.clickAction('go-jobs');
+ assert.match(h.elements['#app'].innerHTML,/Создать задание/);assert.match(h.elements['#app'].innerHTML,/Поиск без искусственной задержки/);
+ await h.clickAction('new-task');const form=h.elements['#dialog'].innerHTML;
+ assert.match(form,/id='masslook-task-form'/);assert.match(form,/name='name'/);assert.match(form,/name='file'/);
+ assert.match(form,/name='delay' value='5'/);assert.match(form,/name='max_users' value='5000'/);
+ assert.match(form,/Создать и запустить/);assert.doesNotMatch(form,/пачками по 5/);
+ const before=h.elements['#dialog'].innerHTML;await h.poll();assert.equal(h.elements['#dialog'].innerHTML,before);
+});
+
+test('Task creation sends its file and retry identity with the selected account and CSRF',async()=>{
+ const h=await harness((p,_,o)=>p==='/api/masslook/tasks'?json({ok:true,id:'new-task',total:2}):taskNormal(p,o));
+ await h.clickAction('select-account',{slot:'2'});await h.clickAction('new-task');
+ const file=new File(['@first_group\n@second_group'],'own.txt',{type:'text/plain'});
+ await h.submitForm('masslook-task-form',{name:'Мой список',request_id:'a'.repeat(32),file,mode:'members',max_users:'5000',delay:'5'});
+ const req=h.requests.find(r=>r.path==='/api/masslook/tasks');assert(req);
+ assert.equal(req.options.method,'POST');assert.equal(req.options.headers['X-Story-Account'],'2');assert.equal(req.options.headers['X-CSRF-Token'],'test-csrf');
+ assert.equal(req.options.body.get('name'),'Мой список');assert.equal(req.options.body.get('file').name,'own.txt');
+ assert.equal(req.options.body.get('request_id'),'a'.repeat(32));assert.equal(req.options.body.get('delay'),'5');
+ assert.equal(h.elements['#dialog'].open,false);
+});
+
+test('Task controls target only their task and active account',async()=>{
+ const h=await harness((p,_,o)=>p==='/api/masslook/tasks/task-2/control'?json({ok:true}):taskNormal(p,o));
+ await h.clickAction('select-account',{slot:'2'});await h.clickAction('task-pause',{id:'task-2'});
+ const req=h.requests.find(r=>r.path==='/api/masslook/tasks/task-2/control');
+ assert.equal(req.options.headers['X-Story-Account'],'2');assert.equal(req.options.headers['X-CSRF-Token'],'test-csrf');
+ assert.deepEqual(JSON.parse(req.options.body),{action:'pause'});
+ assert.equal(h.requests.some(r=>r.path==='/api/source-imports/task-2/control'),false);
+});
+
+test('Task chat details paginate and escape file references and error messages',async()=>{
+ const h=await harness((p,_,o)=>p.startsWith('/api/masslook/tasks/task-1?')?json({chats:[{ref:'<img onerror=bad>',status:'failed',checked:9,found:1,viewed:0,message:'<script>bad</script>'}],total:200}):taskNormal(p,o));
+ await h.clickAction('task-chats',{id:'task-1',offset:'50'});
+ assert(h.requests.some(r=>r.path==='/api/masslook/tasks/task-1?offset=50&limit=50'));
+ const html=h.elements['#dialog'].innerHTML;assert.match(html,/&lt;img/);assert.match(html,/&lt;script&gt;/);
+ assert.doesNotMatch(html,/<img onerror|<script>bad/);assert.match(html,/data-offset='100'/);
+});
+
+test('A late task detail response cannot replace a newly opened upload form',async()=>{
+ let resolve;const pending=new Promise(r=>resolve=r);
+ const h=await harness((p,_,o)=>p.startsWith('/api/masslook/tasks/task-1?')?pending:taskNormal(p,o));
+ const request=h.clickAction('task-chats',{id:'task-1'});await h.settle();await h.clickAction('new-task');
+ const form=h.elements['#dialog'].innerHTML;
+ resolve(json({chats:[],total:0}));await request;
+ assert.equal(h.elements['#dialog'].innerHTML,form);assert.match(form,/masslook-task-form/);
+});
+
+test('Task features wait for the compatible backend without sending a missing-route request',async()=>{
+ const h=await harness((p,_,o)=>scopedNormal(p,o));
+ await h.clickAction('new-task');assert.match(h.elements['#toast'].textContent,/обновления сервера/);
+ assert.equal(h.requests.some(r=>r.path.startsWith('/api/masslook/tasks')),false);
+});
+
+test('Task workspace and filenames are cleared when switching account',async()=>{
+ const h=await harness((p,_,o)=>taskNormal(p,o));
+ await h.clickAction('select-account',{slot:'2'});await h.clickAction('go-jobs');
+ assert.match(h.elements['#app'].innerHTML,/own-2\.txt/);assert.doesNotMatch(h.elements['#app'].innerHTML,/own-1\.txt/);
+});

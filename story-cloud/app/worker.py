@@ -14,8 +14,8 @@ from .channel_posts import process_posts
 ACTIVE = ('queued','running','waiting','paused')
 TERMINAL = ('done','failed','cancelled')
 VIEW_LIMIT_24H = 200
-STORY_BATCH_SIZE = 5
-SCAN_PAGE_SIZE = 25
+STORY_BATCH_SIZE = 1
+SCAN_PAGE_SIZE = 100
 
 
 class Worker:
@@ -39,6 +39,7 @@ class Worker:
                     self.db.recover()
                     recovered_generation=generation
                     needs_recovery=False
+                self.db.resume_automatic()
                 job_id = self.db.claim()
                 if not job_id:
                     await asyncio.sleep(1)
@@ -94,11 +95,14 @@ class Worker:
         except SnapshotError as exc:
             current=self.db.job(job_id)
             if current and current['status'] in ('running','queued'):
-                self.db.update_job(job_id,status='paused',message=str(exc))
+                self.db.update_job(job_id,status='paused',pause_reason='storage',next_run=now()+5,message=str(exc))
         except sqlite3.OperationalError:
             if self.db.running(job_id):
                 if job['kind'] in ('view','masslook','channel_posts'):
-                    self.db.update_job(job_id,status='paused',message='Не удалось сохранить результат. Проверьте его перед продолжением.')
+                    retries=job['retries']+1
+                    self.db.update_job(job_id,status='paused',pause_reason='storage' if retries<=3 else 'storage_error',
+                        retries=retries,next_run=now()+30,message='Не удалось сохранить результат. '+
+                        ('Продолжим после восстановления сохранения.' if retries<=3 else 'Проверьте хранилище: три попытки восстановления не помогли.'))
                 else:
                     retries=job['retries']+1
                     self.db.update_job(job_id,status='waiting' if retries<=3 else 'paused',retries=retries,
@@ -124,7 +128,7 @@ class Worker:
             fatal={'SESSION_REVOKED','SESSION_EXPIRED','SESSION_INVALID','SESSION_DUPLICATED','ACCOUNT_BANNED','ACCOUNT_DELETED','ACCOUNT_FROZEN'}
             if error.code in fatal:
                 message=str(error)+' Все задания приостановлены. Проверьте аккаунт во вкладке «Аккаунт».'
-                self.db.execute("UPDATE jobs SET status='paused',message=?,updated_at=? WHERE status IN ('queued','running','waiting')",(message,now()))
+                self.db.execute("UPDATE jobs SET status='paused',pause_reason='account',message=?,updated_at=? WHERE status IN ('queued','running','waiting')",(message,now()))
                 self.db.event(message,job_id,'error')
                 await self.gateway.close()
                 return
@@ -244,9 +248,13 @@ class Worker:
 
     async def masslook(self,job):
         p=job['payload']
+        if p.get('uncertain'):
+            p['phase']='view'
+            p.setdefault('user_ids',[])
+            self.db.update_job(job['id'],payload=p)
         if p.get('phase') in ('view','reactions'):
             return await self.view(job)
-        source=self.db.one('SELECT * FROM sources WHERE id=?',(job['source_id'],))
+        source=p.get('source') or self.db.one('SELECT * FROM sources WHERE id=?',(job['source_id'],))
         if not source:
             self.db.update_job(job['id'],status='cancelled',message='Источник удалён.')
             self.db.cleanup_masslook(job['id'],final=True)
@@ -259,18 +267,22 @@ class Worker:
             if not self.db.running(job['id']):return 0
             queue=p.setdefault('user_ids',[])
             if stories and pending['user_id'] not in queue:queue.append(pending['user_id'])
-            if len(queue)>=STORY_BATCH_SIZE:p['phase']='view';p['position']=0
+            if stories:p['phase']='view';p['position']=0
             with self.db.connect() as c:
                 c.execute('UPDATE people SET stories=?,checked_at=? WHERE user_id=?',(json.dumps(stories),now(),pending['user_id']))
                 c.execute('UPDATE job_people SET checked=1 WHERE job_id=? AND user_id=?',(job['id'],pending['user_id']))
                 c.execute('UPDATE jobs SET payload=?,checked=checked+1,found=found+?,message=?,updated_at=? WHERE id=?',
-                    (json.dumps(p),int(bool(stories)),f'Пачка из {len(queue)} пользователей: переходим к просмотру.' if p.get('phase')=='view' else f'Ищем истории: в пачке {len(queue)} из {STORY_BATCH_SIZE}.',now(),job['id']))
+                    (json.dumps(p),int(bool(stories)),'Истории найдены. Сразу переходим к просмотру.' if stories else 'Ищем доступные истории.',now(),job['id']))
             if not stories:self.db.cleanup_masslook(job['id'],[pending['user_id']])
-            return 3
+            if stories:
+                fresh=self.db.job(job['id'])
+                fresh['_restore_generation']=job['_restore_generation']
+                return await self.view(fresh)
+            return 0
         if p.get('gather_done'):
             if p.get('user_ids'):
                 p['phase']='view';p['position']=0
-                self.db.update_job(job['id'],payload=p,message='Чат закончился. Смотрим неполную последнюю пачку.')
+                self.db.update_job(job['id'],payload=p,message='Смотрим найденные истории.')
             else:
                 self.db.update_job(job['id'],status='done',message=f'Проверено {job["checked"]}; найдено с историями {job["found"]}; подтверждено просмотров {job["viewed"]}.')
                 self.db.cleanup_masslook(job['id'],final=True)
@@ -285,22 +297,40 @@ class Worker:
         page=await self.gateway.gather(source['ref'],source['mode'],p.get('cursor',0),min(SCAN_PAGE_SIZE,remaining))
         self.ensure_snapshot(job)
         if not self.db.running(job['id']):return 0
-        added=0
+        people=list({person['user_id']:person for person in page.people[:SCAN_PAGE_SIZE]}.values())
+        if people:
+            ids=[person['user_id'] for person in people]
+            known={row['user_id'] for row in self.db.all(
+                'SELECT user_id FROM masslook_seen WHERE job_id=? AND user_id IN ('+','.join('?' for _ in ids)+')',
+                [job['id'],*ids])}
+            people=[person for person in people if person['user_id'] not in known]
+        check=getattr(self.gateway,'story_candidates',None)
+        candidates=await check(people) if check else {}
+        self.ensure_snapshot(job)
+        if not self.db.running(job['id']):return 0
+        added=0;negative=0
         with self.db.connect() as c:
-            for person in page.people[:SCAN_PAGE_SIZE]:
+            for person in people:
                 if added>=remaining:break
                 if not c.execute('INSERT OR IGNORE INTO masslook_seen VALUES(?,?)',(job['id'],person['user_id'])).rowcount:continue
+                added+=1
+                if candidates.get(person['user_id']) is False:
+                    negative+=1
+                    c.execute("UPDATE people SET stories='[]',checked_at=? WHERE user_id=?",(now(),person['user_id']))
+                    continue
                 c.execute('''INSERT INTO people(user_id,name,username,peer,created_at,is_transient) VALUES(?,?,?,?,?,1)
                              ON CONFLICT(user_id) DO UPDATE SET name=excluded.name,username=excluded.username,peer=excluded.peer''',
                     (person['user_id'],person['name'],person.get('username'),person['peer'],now()))
                 c.execute('INSERT OR IGNORE INTO job_people(job_id,user_id) VALUES(?,?)',(job['id'],person['user_id']))
-                added+=1
             p['cursor']=page.cursor;p['pages']=p.get('pages',0)+1;p['phase']='check'
             p['gather_done']=bool(page.done or job['collected']+added>=source['max_users'])
-            c.execute('UPDATE sources SET title=? WHERE id=?',(page.title,source['id']))
-            c.execute('UPDATE jobs SET payload=?,collected=collected+?,message=?,updated_at=? WHERE id=?',
-                (json.dumps(p),added,'Проверяем небольшую страницу пользователей; большую базу не накапливаем.',now(),job['id']))
-        return 3
+            if job['source_id']:
+                c.execute('UPDATE sources SET title=? WHERE id=?',(page.title,source['id']))
+            elif p.get('source'):
+                p['source']['title']=page.title
+            c.execute('UPDATE jobs SET payload=?,collected=collected+?,checked=checked+?,message=?,updated_at=? WHERE id=?',
+                (json.dumps(p),added,negative,'Быстрая проверка наличия историй. Найденных авторов смотрим по одному.',now(),job['id']))
+        return 0
 
     async def view(self, job):
         p=job['payload']
@@ -317,7 +347,7 @@ class Worker:
                 self.db.cleanup_masslook(job['id'],p['user_ids'])
                 p['user_ids']=[];p['position']=0;p['phase']='check'
                 p.pop('uncertain',None)
-                self.db.update_job(job['id'],payload=p,message='Пачка обработана. Продолжаем поиск историй.')
+                self.db.update_job(job['id'],payload=p,message='Продолжаем поиск следующего автора с историями.')
                 return 0
             self.db.update_job(job['id'],status='done',message='Просмотр выбранной аудитории завершён.')
             self.db.event('Задание просмотра завершено.',job['id'])
@@ -330,13 +360,18 @@ class Worker:
         recent+=self.db.one('SELECT COUNT(*) n FROM view_attempts WHERE account_id=? AND created_at>?',
                            (account['user_id'],now()-86400))['n']
         if recent>=VIEW_LIMIT_24H:
-            self.db.update_job(job['id'],status='paused',message='Достигнут внутренний лимит: 200 историй за 24 часа.')
+            deadline=self.db.view_limit_deadline(account['user_id'])
+            self.db.update_job(job['id'],status='waiting',pause_reason='daily_limit',next_run=deadline,
+                message='Достигнут лимит 200 историй за 24 часа. Продолжим автоматически, когда освободится лимит.')
             return 0
         person=self.db.one('SELECT * FROM people WHERE user_id=?',(p['user_ids'][position],))
         count=0
         pending=False
         if person:
-            stories=await self.gateway.stories(person)
+            if job['kind']=='masslook' and (person.get('checked_at') or 0)>=now()-30:
+                stories=[s for s in json.loads(person['stories']) if s['expires']>now()]
+            else:
+                stories=await self.gateway.stories(person)
             self.ensure_snapshot(job)
             if not self.db.running(job['id']):
                 return 0
@@ -347,7 +382,7 @@ class Worker:
             self.db.execute('UPDATE people SET stories=?,checked_at=? WHERE user_id=?',
                             (json.dumps(stories),now(),person['user_id']))
             seen=self.db.viewed_ids(account['user_id'],person['user_id'])
-            ids=[story['id'] for story in stories if story['id'] not in seen][:min(200,VIEW_LIMIT_24H-recent)]
+            ids=sorted({story['id'] for story in stories if story['id'] not in seen})[:min(200,VIEW_LIMIT_24H-recent)]
             if ids:
                 p['uncertain']={'user_id':person['user_id'],'story_ids':ids}
                 with self.db.connect() as c:
@@ -379,13 +414,19 @@ class Worker:
                     raise
                 except ViewNotConfirmedError as exc:
                     p.pop('uncertain',None)
+                    p['position']=position+1
                     with self.db.connect() as c:
-                        for story_id in ids:c.execute('DELETE FROM view_attempts WHERE account_id=? AND user_id=? AND story_id=?',(account['user_id'],person['user_id'],story_id))
-                        c.execute("UPDATE jobs SET status=CASE WHEN status='running' THEN 'paused' ELSE status END,payload=?,unconfirmed=unconfirmed+1,message=CASE WHEN status IN ('running','paused') THEN ? ELSE message END,updated_at=? WHERE id=?",(json.dumps(p),str(exc),now(),job['id']))
+                        # Keep attempted IDs even for a negative/malformed ACK.
+                        # A later task must not silently resend the same effect.
+                        c.execute("UPDATE jobs SET status=CASE WHEN status='running' THEN 'waiting' ELSE status END,payload=?,unconfirmed=unconfirmed+1,next_run=MAX(next_run,?),message=CASE WHEN status='running' THEN ? ELSE message END,updated_at=? WHERE id=?",
+                            (json.dumps(p),now()+p.get('delay',5),str(exc)+' Попытка пропущена; очередь продолжится автоматически.',now(),job['id']))
                     return 0
-                except BaseException:
+                except BaseException as exc:
+                    if isinstance(exc,SnapshotError):raise
                     if self.db.running(job['id']):
-                        self.db.update_job(job['id'],status='paused',unconfirmed=job.get('unconfirmed',0)+1,message='Ответ на просмотр не получен. Счётчик не увеличен; повтор исключён до проверки.')
+                        p['uncertain']['counted']=True
+                        self.db.update_job(job['id'],status='waiting',payload=p,next_run=now()+p.get('delay',5),
+                            unconfirmed=job.get('unconfirmed',0)+1,message='Ответ на просмотр не получен. Попытка будет пропущена автоматически без повтора.')
                     raise
                 with self.db.connect() as c:
                     for story_id in ids:
@@ -440,7 +481,9 @@ class Worker:
             return 3
         used=self.db.one("SELECT COUNT(*) n FROM reaction_tasks WHERE status IN ('done','sending','uncertain') AND updated_at>?",(now()-86400,))['n']
         if used>=VIEW_LIMIT_24H:
-            self.db.update_job(job['id'],status='paused',message='Достигнут внутренний лимит: 200 реакций за 24 часа.')
+            oldest=self.db.one("SELECT MIN(updated_at) stamp FROM reaction_tasks WHERE status IN ('done','sending','uncertain') AND updated_at>?",(now()-86400,))['stamp']
+            self.db.update_job(job['id'],status='waiting',pause_reason='daily_limit',next_run=oldest+86401,
+                message='Достигнут лимит 200 реакций за 24 часа. Продолжим автоматически после ожидания.')
             return 0
         self.db.execute("UPDATE reaction_tasks SET status='sending',updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",(now(),*key))
         try:
@@ -461,7 +504,8 @@ class Worker:
                 self.db.execute("UPDATE reaction_tasks SET status='uncertain',message=?,updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",
                                 ('Результат реакции не подтверждён. Повторная отправка исключена.',now(),*key))
                 if self.db.running(job['id']):
-                    self.db.update_job(job['id'],status='paused',message='Результат реакции не подтверждён. При продолжении она будет пропущена.')
+                    self.db.update_job(job['id'],status='waiting',next_run=now()+p.get('delay',5),
+                        message='Результат реакции не подтверждён. Пропустим её автоматически без повторной отправки.')
             raise
         with self.db.connect() as c:
             c.execute("UPDATE reaction_tasks SET status='done',message='',updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",(now(),*key))

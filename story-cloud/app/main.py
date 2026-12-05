@@ -37,6 +37,7 @@ from .avatar import MAX_PHOTO_UPLOAD, prepare_avatar
 from .diagnostics import import_diagnostic
 from .chat_files import MAX_CHAT_FILE, ChatFileError, parse_chat_file
 from .source_store import SourceStoreError, add_source as store_source, import_sources, control_import, start_scan
+from .masslook_tasks import create_task, list_tasks, task_chats, control_task
 from .people_imports import (MAX_PEOPLE_FILE, PeopleImportError, PeopleList,
                              normalize_person, parse_people_file, queue_people)
 from .proxies import ProxyStoreError
@@ -65,7 +66,7 @@ class BodyLimitMiddleware:
         if scope['type']!='http':
             return await self.app(scope,receive,send)
         limit = (MAX_UPLOAD+128*1024 if scope['path']=='/api/account/tdata' else
-                 MAX_CHAT_FILE+64*1024 if scope['path'] in ('/api/sources/import','/api/people/import') else
+                 MAX_CHAT_FILE+64*1024 if scope['path'] in ('/api/sources/import','/api/people/import','/api/masslook/tasks') else
                  MAX_PHOTO_UPLOAD+64*1024 if scope['path']=='/api/account/profile/photo' else 128*1024)
         headers=dict(scope.get('headers',[]))
         try:
@@ -115,7 +116,7 @@ class ViewInput(BaseModel):
 
 
 class MasslookInput(BaseModel):
-    delay: int = Field(default=15,ge=5,le=300)
+    delay: int = Field(default=5,ge=5,le=300)
 
 
 class PersonInput(BaseModel):
@@ -349,11 +350,11 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                           FROM sources s LEFT JOIN jobs j ON j.id=(SELECT id FROM jobs WHERE source_id=s.id AND kind IN ('scan','masslook') ORDER BY created_at DESC,rowid DESC LIMIT 1)
                           ORDER BY s.created_at DESC,s.rowid DESC''')
         jobs=[]
-        for row in db.all("SELECT * FROM jobs ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'waiting' THEN 1 WHEN 'queued' THEN 2 WHEN 'paused' THEN 3 ELSE 4 END,created_at DESC,rowid DESC LIMIT 600"):
+        for row in db.all("SELECT * FROM jobs WHERE NOT EXISTS(SELECT 1 FROM masslook_task_jobs m WHERE m.job_id=jobs.id) ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'waiting' THEN 1 WHEN 'queued' THEN 2 WHEN 'paused' THEN 3 ELSE 4 END,created_at DESC,rowid DESC LIMIT 600"):
             p=json.loads(row['payload'])
             item = db.public_job(row)|{'total':len(p.get('user_ids',[])) if row['kind']=='view' else row['collected'],
                                        'phase':p.get('phase','gather')}
-            if row['kind']=='masslook':item.update(batch_size=5,batch_pending=max(0,len(p.get('user_ids',[]))-p.get('position',0)))
+            if row['kind']=='masslook':item.update(batch_size=1,batch_pending=max(0,len(p.get('user_ids',[]))-p.get('position',0)))
             if row['kind']=='people_import':
                 item.update(total=len(p.get('refs',[])), processed=p.get('position',0),
                             added=p.get('added',0), rejected=p.get('rejected',0),
@@ -370,7 +371,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
         cooldown=db.one("SELECT value FROM runtime WHERE key='telegram_wait_until'")
         head=db.one("SELECT id,status,message FROM jobs WHERE kind='masslook' AND status IN ('queued','running','waiting','paused') ORDER BY created_at,rowid LIMIT 1")
         queue_pause=None
-        if head and head['status']=='paused':
+        if head and head['status']=='paused' and not db.one("SELECT id FROM jobs WHERE kind='masslook' AND status IN ('queued','running','waiting')"):
             waiting=db.one("SELECT COUNT(*) n FROM jobs WHERE kind='masslook' AND status IN ('queued','waiting')")['n']
             queue_pause={'id':head['id'],'message':head['message'],'waiting_count':waiting}
         job_counts={r['status']:r['n'] for r in db.all('SELECT status,COUNT(*) n FROM jobs GROUP BY status')}
@@ -379,12 +380,15 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                            SUM(j.status='waiting') waiting,SUM(j.status='paused') paused,
                            SUM(j.status='done') done,SUM(j.status='failed') failed,SUM(j.status='cancelled') cancelled
                            FROM source_imports i JOIN source_import_jobs ij ON ij.import_id=i.id
-                           JOIN jobs j ON j.id=ij.job_id GROUP BY i.id ORDER BY i.created_at DESC,i.rowid DESC LIMIT 5''')
-        payload={'account':db.public_account(),'accounts':hub.public_accounts(),'active_account':db.slot,'max_accounts':MAX_ACCOUNTS,'module_version':2,'workspace_version':1,
+                           JOIN jobs j ON j.id=ij.job_id
+                           WHERE NOT EXISTS(SELECT 1 FROM masslook_tasks t WHERE t.request_id='legacy_'||i.id)
+                           GROUP BY i.id ORDER BY i.created_at DESC,i.rowid DESC LIMIT 5''')
+        payload={'account':db.public_account(),'accounts':hub.public_accounts(),'active_account':db.slot,'max_accounts':MAX_ACCOUNTS,'module_version':2,'workspace_version':1,'task_version':3,
                 'proxy':hub.proxy_store.selected(db.slot),
                 'channels':db.all('SELECT id,title,username,created_at FROM channels ORDER BY created_at DESC LIMIT 100'),
                 'sources':sources,'jobs':jobs,'events':db.all('SELECT * FROM events ORDER BY id DESC LIMIT 50'),
                 'job_counts':job_counts,'job_total':sum(job_counts.values()),'source_imports':imports,'queue_pause':queue_pause,
+                'masslook_tasks':list_tasks(db),
                 'stats':{'people':counts['people'],'active':counts['active'],'views_24h':db.one('SELECT COUNT(*) n FROM views WHERE viewed_at>?',(now()-86400,))['n']},
                 'view_limit_24h':VIEW_LIMIT_24H,'cooldown_until':cooldown['value'] if cooldown else 0,
                 'telegram_api_configured':bool(config.telegram_api_id and config.telegram_api_hash) or config.public_api_defaults,
@@ -628,6 +632,8 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 c.execute('DELETE FROM reaction_tasks')
                 c.execute('DELETE FROM channel_requests')
                 c.execute('DELETE FROM channels')
+                c.execute('DELETE FROM jobs WHERE id IN (SELECT job_id FROM masslook_task_jobs)')
+                c.execute('DELETE FROM masslook_tasks')
             db.event('Аккаунт отключён. Локальные данные сессии и аудитории удалены.')
         return {'ok':True,'revoked':revoked,'message':('Облачная сессия завершена.' if revoked else 'Данные удалены. Завершите сессию ZAVOD 1.0 в настройках Telegram, если она осталась активной.')}
 
@@ -696,6 +702,36 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
             return {'id':start_scan(db,source_id,auto_view=True,delay=body.delay)}
         except SourceStoreError as exc:
             raise HTTPException(exc.status,str(exc)) from None
+
+    @app.post('/api/masslook/tasks')
+    async def new_masslook_task(file: UploadFile=File(...),name: str=Form(...),mode: str=Form('members'),
+                               max_users: int=Form(5000),delay: int=Form(5),request_id: str=Form(''),
+                               login=Depends(authenticated)):
+        try:
+            data=await file.read(MAX_CHAT_FILE+1)
+            parsed=await asyncio.to_thread(parse_chat_file,data,file.filename or '')
+            if storage:await storage.flush()
+            return create_task(db,parsed,data,name=name,filename=file.filename or '',mode=mode,
+                               max_users=max_users,delay=delay,request_id=request_id or uuid.uuid4().hex)
+        except ChatFileError as exc:
+            raise HTTPException(400,str(exc)) from None
+        except SourceStoreError as exc:
+            raise HTTPException(exc.status,str(exc)) from None
+        except SnapshotError as exc:
+            raise HTTPException(503,str(exc)) from None
+        finally:
+            await file.close()
+
+    @app.get('/api/masslook/tasks/{task_id}')
+    def masslook_task_details(task_id: str,offset: int=0,limit: int=50,login=Depends(authenticated)):
+        if not 0<=offset<=100000 or not 1<=limit<=50:raise HTTPException(400,'Некорректная страница чатов.')
+        try:return task_chats(db,task_id,offset,limit)
+        except SourceStoreError as exc:raise HTTPException(exc.status,str(exc)) from None
+
+    @app.post('/api/masslook/tasks/{task_id}/control')
+    def control_masslook_task(task_id: str,body: ControlInput,login=Depends(authenticated)):
+        try:return control_task(db,task_id,body.action)
+        except SourceStoreError as exc:raise HTTPException(exc.status,str(exc)) from None
 
     @app.post('/api/people')
     def add_person(body: PersonInput,login=Depends(authenticated)):
@@ -805,9 +841,9 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 raise HTTPException(404,'Задание не найдено.')
             action=body.action
             if action=='pause' and job['status'] in ('queued','running','waiting'):
-                c.execute("UPDATE jobs SET status='paused',message='Приостановлено пользователем.',updated_at=? WHERE id=?",(now(),job_id))
+                c.execute("UPDATE jobs SET status='paused',pause_reason='manual',message='Приостановлено пользователем.',updated_at=? WHERE id=?",(now(),job_id))
             elif action=='cancel' and job['status'] in ('queued','running','waiting','paused','failed'):
-                c.execute("UPDATE jobs SET status='cancelled',message='Остановлено пользователем.',updated_at=? WHERE id=?",(now(),job_id))
+                c.execute("UPDATE jobs SET status='cancelled',pause_reason='manual',message='Остановлено пользователем.',updated_at=? WHERE id=?",(now(),job_id))
             elif action=='resume' and job['status'] in ('paused','failed'):
                 if not c.execute('SELECT id FROM account WHERE id=1').fetchone():
                     raise HTTPException(409,'Сначала подключите аккаунт.')
@@ -820,7 +856,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                     payload.pop('uncertain')
                     c.execute('INSERT INTO events(job_id,level,message,created_at) VALUES(?,?,?,?)',
                               (job_id,'warning','Истории с неподтверждённым результатом пропущены при продолжении.',now()))
-                c.execute('UPDATE jobs SET status=?,payload=?,message=?,retries=0,updated_at=? WHERE id=?',
+                c.execute("UPDATE jobs SET status=?,payload=?,message=?,pause_reason='',retries=0,updated_at=? WHERE id=?",
                           ('waiting' if job['next_run']>now() else 'queued',json.dumps(payload),'Задание продолжено.',now(),job_id))
             else:
                 raise HTTPException(409,'Состояние задания уже изменилось. Обновите страницу.')

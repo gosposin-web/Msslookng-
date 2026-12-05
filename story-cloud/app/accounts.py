@@ -13,6 +13,7 @@ SCOPED_TABLES = frozenset({
     'jobs', 'job_people', 'views', 'view_attempts', 'events', 'runtime',
     'source_imports', 'source_import_jobs', 'people_imports',
     'reaction_tasks', 'channel_requests', 'channels', 'masslook_seen',
+    'masslook_tasks', 'masslook_task_jobs',
 })
 SCOPED_INDEXES = frozenset({
     'jobs_queue', 'jobs_source_created', 'job_people_unchecked',

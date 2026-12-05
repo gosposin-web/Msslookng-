@@ -77,6 +77,16 @@ class DB:
                     import_id TEXT NOT NULL REFERENCES source_imports(id) ON DELETE CASCADE,
                     job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
                     PRIMARY KEY(import_id,job_id));
+                CREATE TABLE IF NOT EXISTS masslook_tasks (
+                    id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
+                    name TEXT NOT NULL, filename TEXT NOT NULL, mode TEXT NOT NULL,
+                    max_users INTEGER NOT NULL, delay INTEGER NOT NULL, status TEXT NOT NULL,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS masslook_task_jobs (
+                    task_id TEXT NOT NULL REFERENCES masslook_tasks(id) ON DELETE CASCADE,
+                    job_id TEXT NOT NULL UNIQUE REFERENCES jobs(id) ON DELETE CASCADE,
+                    ref TEXT NOT NULL, position INTEGER NOT NULL,
+                    PRIMARY KEY(task_id,position));
                 CREATE TABLE IF NOT EXISTS people_imports (
                     id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL,
                     job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, created_at INTEGER NOT NULL);
@@ -100,7 +110,7 @@ class DB:
             additions={
                 'people':{'is_premium':'INTEGER','premium_checked_at':'INTEGER','is_transient':'INTEGER NOT NULL DEFAULT 0'},
                 'jobs':{'reacted':'INTEGER NOT NULL DEFAULT 0','viewed_users':'INTEGER NOT NULL DEFAULT 0',
-                        'unconfirmed':'INTEGER NOT NULL DEFAULT 0'},
+                        'unconfirmed':'INTEGER NOT NULL DEFAULT 0', 'pause_reason':"TEXT NOT NULL DEFAULT ''"},
                 'account_profile':{'about':"TEXT NOT NULL DEFAULT ''",'is_premium':'INTEGER',
                     'personal_channel_id':"TEXT NOT NULL DEFAULT ''",'personal_channel_title':"TEXT NOT NULL DEFAULT ''",
                     'personal_channel_username':"TEXT NOT NULL DEFAULT ''"},
@@ -182,7 +192,7 @@ class DB:
         return row
 
     def update_job(self, job_id, **fields):
-        allowed = {'payload','status','collected','checked','found','viewed','viewed_users','unconfirmed','reacted','message','next_run','retries'}
+        allowed = {'payload','status','collected','checked','found','viewed','viewed_users','unconfirmed','reacted','message','next_run','retries','pause_reason'}
         if not set(fields) <= allowed:
             raise ValueError('Unknown job fields')
         if 'payload' in fields:
@@ -200,11 +210,11 @@ class DB:
                 return None
             row = c.execute("""SELECT id FROM jobs WHERE status IN ('queued','waiting') AND next_run<=?
                                AND (kind<>'masslook' OR id=(SELECT id FROM jobs WHERE kind='masslook'
-                                   AND status IN ('queued','running','waiting','paused') ORDER BY created_at,rowid LIMIT 1))
+                                   AND status IN ('queued','running','waiting') ORDER BY created_at,rowid LIMIT 1))
                                ORDER BY created_at,rowid LIMIT 1""", (now(),)).fetchone()
             if not row:
                 return None
-            c.execute("UPDATE jobs SET status='running',updated_at=? WHERE id=?", (now(),row['id']))
+            c.execute("UPDATE jobs SET status='running',pause_reason='',updated_at=? WHERE id=?", (now(),row['id']))
             return row['id']
 
     def running(self, job_id):
@@ -213,7 +223,60 @@ class DB:
     def requeue(self, job_id, delay=0):
         self.execute("UPDATE jobs SET status='queued',next_run=?,updated_at=? WHERE id=? AND status='running'", (now()+delay,now(),job_id))
 
+    def view_limit_deadline(self, account_id):
+        oldest=self.one('''SELECT MIN(stamp) stamp FROM (
+            SELECT viewed_at stamp FROM views WHERE account_id=? AND viewed_at>?
+            UNION ALL SELECT created_at stamp FROM view_attempts WHERE account_id=? AND created_at>?)''',
+            (account_id,now()-86400,account_id,now()-86400))['stamp']
+        return max(now()+1,(oldest or now())+86401)
+
+    def resume_automatic(self):
+        """Called only after the worker has a ready, successfully flushed store.
+
+        Explicit user/account pauses stay stopped. Unknown effects are skipped,
+        never resent. The exact old messages migrate the already-paused queue.
+        """
+        old_negative={'Telegram не подтвердил регистрацию просмотров. Они не включены в счётчик.',
+                      'Telegram не подтвердил просмотр. Счётчик не увеличен.'}
+        old_unknown={'Ответ на просмотр не получен. Счётчик не увеличен; повтор исключён до проверки.',
+                     'Результат реакции не подтверждён. При продолжении она будет пропущена.'}
+        for row in self.all("SELECT * FROM jobs WHERE status='paused' AND kind IN ('view','masslook')"):
+            payload=json.loads(row['payload'])
+            message=row['message']
+            if row['pause_reason']=='storage' and row['next_run']>now():continue
+            legacy=not row['pause_reason'] and message in old_negative|old_unknown
+            if row['pause_reason'] not in ('storage','uncertain_view') and not legacy:
+                if not row['pause_reason'] and message=='Достигнут внутренний лимит: 200 историй за 24 часа.':
+                    account=self.account()
+                    if account:self._resume_legacy_limit(row,self.view_limit_deadline(account['user_id']),'Ожидаем освобождения суточного лимита. Продолжим автоматически.')
+                elif not row['pause_reason'] and message=='Достигнут внутренний лимит: 200 реакций за 24 часа.':
+                    oldest=self.one("SELECT MIN(updated_at) stamp FROM reaction_tasks WHERE status IN ('done','sending','uncertain') AND updated_at>?",(now()-86400,))['stamp']
+                    self._resume_legacy_limit(row,max(now(),(oldest or now()-86400)+86401),'Ожидаем освобождения лимита реакций. Продолжим автоматически.')
+                continue
+            if legacy and message in old_negative and not payload.get('uncertain'):
+                # The old negative-ACK branch removed its intent without moving
+                # the cursor. Retain a conservative no-repeat record for it.
+                position=payload.get('position',0)
+                ids=payload.get('user_ids',[])
+                person=self.one('SELECT stories FROM people WHERE user_id=?',(ids[position],)) if position<len(ids) else None
+                account=self.account()
+                if person and account:
+                    for story in json.loads(person['stories']):
+                        self.execute('INSERT OR IGNORE INTO view_attempts VALUES(?,?,?,?)',
+                                     (account['user_id'],ids[position],story['id'],now()))
+                payload['position']=position+1
+            self.execute("""UPDATE jobs SET status='queued',payload=?,pause_reason='',message=?,updated_at=?
+                WHERE id=? AND status='paused' AND pause_reason=? AND message=?""",
+                (json.dumps(payload),'Очередь продолжена автоматически. Неподтверждённые действия пропускаются без повтора.',
+                 now(),row['id'],row['pause_reason'],row['message']))
+
+    def _resume_legacy_limit(self,row,deadline,message):
+        self.execute("""UPDATE jobs SET status='waiting',pause_reason='daily_limit',next_run=?,message=?,updated_at=?
+            WHERE id=? AND status='paused' AND pause_reason='' AND message=?""",
+            (deadline,message,now(),row['id'],row['message']))
+
     def recover(self):
+        self.adopt_source_imports()
         # Discovery/checking has no Telegram side effect. Preserve deliberate
         # user pauses, but resume safe read steps interrupted by a server restart.
         self.execute("""UPDATE jobs SET status='queued',message='Поиск историй продолжен после перезапуска.',updated_at=?
@@ -222,14 +285,42 @@ class DB:
                         AND json_type(payload,'$.uncertain') IS NULL
                         AND NOT EXISTS(SELECT 1 FROM reaction_tasks r WHERE r.job_id=jobs.id AND r.status='sending')""",(now(),))
         self.execute("UPDATE reaction_tasks SET status='uncertain',message='Сервер перезапущен до подтверждения реакции.' WHERE status='sending'")
-        # A view RPC might have succeeded before a crash. Do not silently repeat it.
-        self.execute("UPDATE jobs SET status='paused',message='Сервер перезапущен. Проверьте результат и продолжите вручную.',updated_at=? WHERE status='running' AND kind IN ('view','masslook')", (now(),))
+        # Durable view intents survive a crash. Continue through the skip branch;
+        # a restart does not require a click and never resends an unknown effect.
+        for row in self.all("SELECT * FROM jobs WHERE status='running' AND kind IN ('view','masslook')"):
+            payload=json.loads(row['payload'])
+            unconfirmed=row['unconfirmed']
+            if payload.get('uncertain') and not payload['uncertain'].get('counted'):
+                payload['uncertain']['counted']=True
+                unconfirmed+=1
+            self.execute("""UPDATE jobs SET status='queued',payload=?,unconfirmed=?,message=?,updated_at=?
+                WHERE id=? AND status='running'""",(json.dumps(payload),unconfirmed,
+                'Задание восстановлено после перезапуска. Неподтверждённые действия пропускаются без повтора.',now(),row['id']))
         self.execute("UPDATE jobs SET status='queued',updated_at=? WHERE status='running' AND kind IN ('scan','people_import')", (now(),))
         self.execute("""UPDATE jobs SET status=CASE WHEN json_type(payload,'$.sending') IS NULL THEN 'queued' ELSE 'paused' END,
                         message=CASE WHEN json_type(payload,'$.sending') IS NULL THEN 'Перенос постов продолжен после перезапуска.'
                         ELSE 'Пост мог быть отправлен. При продолжении пропустим его без повтора.' END,updated_at=?
                         WHERE status='running' AND kind='channel_posts'""",(now(),))
         self.cleanup_terminal_masslook()
+
+    def adopt_source_imports(self):
+        """Wrap existing file queues without restarting or duplicating their jobs."""
+        with self.connect() as c:
+            for imported in c.execute('SELECT * FROM source_imports').fetchall():
+                rows=c.execute('''SELECT j.id,j.status,s.ref,s.mode,s.max_users,j.payload FROM source_import_jobs m
+                    JOIN jobs j ON j.id=m.job_id LEFT JOIN sources s ON s.id=j.source_id
+                    WHERE m.import_id=? AND j.kind='masslook' ORDER BY j.created_at,j.rowid''',(imported['id'],)).fetchall()
+                if not rows:continue
+                task_id='legacy_'+imported['id']
+                first=rows[0]
+                delay=json.loads(first['payload']).get('delay',15)
+                c.execute('INSERT OR IGNORE INTO masslook_tasks VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                    (task_id,task_id,imported['fingerprint'],'Ранее загруженные чаты','Список из предыдущей версии',
+                     first['mode'] or 'members',first['max_users'] or 5000,delay,
+                     'cancelled' if all(r['status']=='cancelled' for r in rows) else 'active',imported['created_at'],now()))
+                for position,row in enumerate(rows):
+                    c.execute('INSERT OR IGNORE INTO masslook_task_jobs VALUES(?,?,?,?)',
+                        (task_id,row['id'],row['ref'] or 'Удалённый чат',position))
 
     def public_job(self, row):
         return {k: v for k,v in row.items() if k != 'payload'}

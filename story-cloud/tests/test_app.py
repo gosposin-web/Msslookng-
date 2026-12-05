@@ -287,7 +287,7 @@ async def test_uncertain_view_is_skipped_even_in_a_new_job(setup):
     gateway.register_views=uncertain
     jid=db.create_job('view',{'user_ids':['11111'],'position':0,'delay':5})
     await tick(db,worker)
-    assert db.job(jid)['status']=='paused'
+    assert db.job(jid)['status']=='waiting'
     assert db.job(jid)['payload']['uncertain']
     assert db.one('SELECT COUNT(*) n FROM views')['n']==0
     assert client.post(f'/api/jobs/{jid}/control',json={'action':'cancel'}).status_code==200
@@ -304,7 +304,7 @@ def test_restart_recovery_is_conservative(setup):
     db.update_job(b,status='running')
     db.recover()
     assert db.job(a)['status']=='queued'
-    assert db.job(b)['status']=='paused'
+    assert db.job(b)['status']=='queued'
 
 
 def test_export_sanitizes_formulas_and_omits_peer(setup):

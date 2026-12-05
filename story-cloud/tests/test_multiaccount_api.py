@@ -118,7 +118,7 @@ def test_queue_pause_names_the_head_job_and_resume_keeps_telegram_deadline(setup
     deadline=now()+600
     db.execute("INSERT INTO runtime VALUES('telegram_wait_until',?)",(deadline,))
     paused=client.get('/api/state').json()['queue_pause']
-    assert paused=={'id':first,'message':'Проверьте результат просмотра.','waiting_count':2}
+    assert paused is None  # A paused task no longer blocks the other chat queues.
     assert client.get('/api/state',headers={'X-Story-Account':'15'}).json()['queue_pause'] is None
     assert client.post('/api/jobs/'+first+'/control',json={'action':'resume'}).status_code==200
     assert client.get('/api/state').json()['queue_pause'] is None

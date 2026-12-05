@@ -61,7 +61,7 @@ async def test_old_view_jobs_remain_view_only(setup):
 
 
 @pytest.mark.asyncio
-async def test_uncertain_reaction_is_never_resent_after_resume(setup):
+async def test_uncertain_reaction_continues_automatically_without_resending(setup):
     client,db,gateway,worker,config=setup
     login(client);account(db,config);target(db,gateway)
     async def status(person): return False
@@ -71,9 +71,8 @@ async def test_uncertain_reaction_is_never_resent_after_resume(setup):
     gateway.premium_for_person=status;gateway.react_story=fail
     jid=db.create_job('view',{'user_ids':['11111'],'position':0,'delay':5,'auto_react':True})
     await tick(db,worker);await tick(db,worker)
-    assert db.job(jid)['status']=='paused'
+    assert db.job(jid)['status']=='waiting' and db.job(jid)['next_run']>now()
     assert db.one('SELECT status FROM reaction_tasks')['status']=='uncertain'
-    assert client.post(f'/api/jobs/{jid}/control',json={'action':'resume'}).status_code==200
     for _ in range(4): await tick(db,worker)
     assert len(gateway.reactions)==1 and db.job(jid)['status']=='done'
 

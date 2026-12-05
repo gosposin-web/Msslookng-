@@ -184,7 +184,11 @@ def test_restart_resumes_only_safe_masslook_reads_and_keeps_pauses_and_intents(s
     legacy=db.create_job('view',{'user_ids':[],'position':0});db.update_job(legacy,status='running')
     db.recover()
     assert all(db.job(jobs[label])['status']=='queued' for label in ('gather','check'))
-    assert all(db.job(jobs[label])['status']=='paused' for label in ('view','reactions','user_pause'))
+    assert all(db.job(jobs[label])['status']=='queued' for label in ('view','reactions'))
+    assert db.job(jobs['user_pause'])['status']=='paused'
     assert db.job(jobs['wait'])['status']=='waiting' and db.job(jobs['wait'])['next_run']>now()
-    assert db.job(uncertain)['status']=='paused' and db.job(uncertain)['payload']['uncertain']
-    assert db.job(legacy)['status']=='paused' and gateway.calls==[]
+    assert db.job(uncertain)['status']=='queued' and db.job(uncertain)['payload']['uncertain']
+    assert db.job(uncertain)['unconfirmed']==1
+    db.recover()
+    assert db.job(uncertain)['unconfirmed']==1
+    assert db.job(legacy)['status']=='queued' and gateway.calls==[]
