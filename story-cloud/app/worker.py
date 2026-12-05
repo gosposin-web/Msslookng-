@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+import time
 
 from telethon.errors import FloodWaitError
 
@@ -10,12 +11,15 @@ from .telegram import friendly_error, PersonLookupError, TelegramError, ViewNotC
 from .snapshot import SnapshotError
 from .account_access import account_error
 from .channel_posts import process_posts
+from .diagnostics import view_diagnostic
 
 ACTIVE = ('queued','running','waiting','paused')
 TERMINAL = ('done','failed','cancelled')
 VIEW_LIMIT_24H = 200
 STORY_BATCH_SIZE = 1
 SCAN_PAGE_SIZE = 100
+READ_QUANTUM_STEPS = 8
+READ_QUANTUM_SECONDS = 2
 
 
 class Worker:
@@ -37,6 +41,7 @@ class Worker:
                 generation=getattr(self.storage,'restore_generation',0)
                 if needs_recovery or recovered_generation!=generation:
                     self.db.recover()
+                    self.log_recovery_state()
                     recovered_generation=generation
                     needs_recovery=False
                 self.db.resume_automatic()
@@ -60,6 +65,21 @@ class Worker:
                 job.get('_restore_generation')!=getattr(self.storage,'restore_generation',0)):
             raise SnapshotError('Облачное сохранение восстановлено заново. Задание приостановлено для проверки.')
 
+    def log_recovery_state(self):
+        """Private operational counts only: never identities, targets or credentials."""
+        if not self.db.account():return
+        counts={row['status']:row['n'] for row in self.db.all(
+            "SELECT status,COUNT(*) n FROM jobs WHERE kind='masslook' GROUP BY status")}
+        acknowledged=self.db.one('SELECT COUNT(*) n FROM views WHERE viewed_at>?',(now()-86400,))['n']
+        attempts=self.db.one('SELECT COUNT(*) n FROM view_attempts WHERE created_at>?',(now()-86400,))['n']
+        head=self.db.one("SELECT status,next_run,pause_reason FROM jobs WHERE kind='masslook' AND status IN ('queued','running','waiting','paused') ORDER BY created_at,rowid LIMIT 1")
+        reason=(head or {}).get('pause_reason','')
+        if reason not in ('','manual','storage','storage_error','account','daily_limit'):reason='other'
+        logging.getLogger('uvicorn.error.story_cloud').info(
+            'telegram_queue_recovered slot=%s acknowledged_today=%s attempts_today=%s queued=%s waiting=%s paused=%s next_wait_seconds=%s pause_reason=%s',
+            getattr(self.db,'slot',1),acknowledged,attempts,counts.get('queued',0),counts.get('waiting',0),counts.get('paused',0),
+            max(0,(head or {}).get('next_run',0)-now()),reason or 'none')
+
     def wait_for_telegram(self,job_id,seconds):
         seconds=max(1,int(seconds))
         self.db.execute("INSERT INTO runtime VALUES('telegram_wait_until',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",(now()+seconds,))
@@ -67,7 +87,7 @@ class Worker:
             self.db.update_job(job_id,status='waiting',next_run=now()+seconds,message=f'Telegram попросил подождать {seconds} сек.')
             self.db.event(f'Ограничение Telegram: ожидание {seconds} сек.',job_id,'warning')
 
-    async def process(self, job_id):
+    async def process(self, job_id, *, read_steps=READ_QUANTUM_STEPS):
         job = self.db.job(job_id)
         if not job or job['status'] != 'running':
             return
@@ -86,7 +106,17 @@ class Worker:
                               'people_import':self.import_people,'channel_posts':self.channel_posts}.get(job['kind'])
                     if not action:
                         raise TelegramError('Неизвестный тип задания. Обновите приложение.')
-                    delay = await action(job)
+                    started=time.monotonic()
+                    generation=job['_restore_generation']
+                    for step in range(max(1,min(READ_QUANTUM_STEPS,read_steps))):
+                        self.ensure_snapshot(job)
+                        delay=await action(job)
+                        if job['kind']!='masslook' or delay or time.monotonic()-started>=READ_QUANTUM_SECONDS:
+                            break
+                        current=self.db.job(job_id)
+                        if not current or current['status']!='running':break
+                        current['_restore_generation']=generation
+                        job=current
             self.db.requeue(job_id,delay=delay)
             if self.storage:
                 await self.storage.flush()
@@ -367,6 +397,7 @@ class Worker:
         person=self.db.one('SELECT * FROM people WHERE user_id=?',(p['user_ids'][position],))
         count=0
         pending=False
+        skip_reason='no_active'
         if person:
             if job['kind']=='masslook' and (person.get('checked_at') or 0)>=now()-30:
                 stories=[s for s in json.loads(person['stories']) if s['expires']>now()]
@@ -383,6 +414,9 @@ class Worker:
                             (json.dumps(stories),now(),person['user_id']))
             seen=self.db.viewed_ids(account['user_id'],person['user_id'])
             ids=sorted({story['id'] for story in stories if story['id'] not in seen})[:min(200,VIEW_LIMIT_24H-recent)]
+            if stories and not ids:
+                confirmed=self.db.confirmed_viewed_ids(account['user_id'],person['user_id'])
+                skip_reason='previous_unknown' if any(s['id'] not in confirmed for s in stories) else 'already_seen'
             if ids:
                 p['uncertain']={'user_id':person['user_id'],'story_ids':ids}
                 with self.db.connect() as c:
@@ -404,6 +438,8 @@ class Worker:
                     accepted=await self.gateway.register_views(person,ids)
                     if accepted is not True:raise ViewNotConfirmedError('Telegram не подтвердил просмотр. Счётчик не увеличен.')
                     self.ensure_snapshot(job)
+                    logging.getLogger('uvicorn.error.story_cloud').info(
+                        'telegram_view_rpc_acknowledged method=ReadStories count=%s slot=%s',len(ids),getattr(self.db,'slot',1))
                 except FloodWaitError:
                     p.pop('uncertain',None)
                     self.db.update_job(job['id'],payload=p)
@@ -413,6 +449,8 @@ class Worker:
                                       (account['user_id'],person['user_id'],story_id))
                     raise
                 except ViewNotConfirmedError as exc:
+                    self.ensure_snapshot(job)
+                    p['last_view_error']=view_diagnostic(exc,'view_ack')
                     p.pop('uncertain',None)
                     p['position']=position+1
                     with self.db.connect() as c:
@@ -423,12 +461,18 @@ class Worker:
                     return 0
                 except BaseException as exc:
                     if isinstance(exc,SnapshotError):raise
+                    if isinstance(exc,asyncio.CancelledError) and self.storage and (
+                            not self.storage.ready or job.get('_restore_generation')!=getattr(self.storage,'restore_generation',0)):raise
+                    self.ensure_snapshot(job)
+                    diagnostic=view_diagnostic(exc,'view_rpc')
                     if self.db.running(job['id']):
+                        p['last_view_error']=diagnostic
                         p['uncertain']['counted']=True
                         self.db.update_job(job['id'],status='waiting',payload=p,next_run=now()+p.get('delay',5),
-                            unconfirmed=job.get('unconfirmed',0)+1,message='Ответ на просмотр не получен. Попытка будет пропущена автоматически без повтора.')
+                            unconfirmed=job.get('unconfirmed',0)+1,message=f'Просмотр не подтверждён: {diagnostic["code"]} ({diagnostic["exception_type"]}). Попытка будет пропущена без повтора.')
                     raise
                 with self.db.connect() as c:
+                    p['last_view_ok_at']=now()
                     for story_id in ids:
                         c.execute('INSERT OR IGNORE INTO views VALUES(?,?,?,?)',
                                   (account['user_id'],person['user_id'],story_id,now()))
@@ -453,8 +497,13 @@ class Worker:
                               (json.dumps(p),int(job['kind']!='masslook'),count,'Просмотры подтверждены Telegram. '+('Отправляем реакцию без Premium.' if pending else 'Продолжаем просмотр.'),now(),job['id']))
                 return 3 if pending else p['delay']
         p['position']=position+1
+        skips=p.setdefault('skip_counts',{})
+        skips[skip_reason]=skips.get(skip_reason,0)+1
+        reasons={'previous_unknown':'Истории ранее запрашивались без подтверждения. Повторный запрос пропущен.',
+                 'already_seen':'Истории уже подтверждённо просмотрены этим аккаунтом. Повтор пропущен.',
+                 'no_active':'Новых доступных активных историй нет.'}
         self.db.update_job(job['id'],payload=p,checked=job['checked']+int(job['kind']!='masslook'),viewed=job['viewed']+count,
-                           message='Новых доступных историй нет или они уже обработаны. Новые просмотры не засчитаны.')
+                           message=reasons[skip_reason])
         return p['delay']
 
     async def react(self,job):
@@ -501,13 +550,16 @@ class Worker:
                                 ('Telegram не разрешил реакцию на эту историю.',now(),*key))
                 return 3
             if job.get('_restore_generation')==getattr(self.storage,'restore_generation',0):
+                p['last_view_error']=view_diagnostic(exc,'reaction_rpc')
                 self.db.execute("UPDATE reaction_tasks SET status='uncertain',message=?,updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",
                                 ('Результат реакции не подтверждён. Повторная отправка исключена.',now(),*key))
                 if self.db.running(job['id']):
-                    self.db.update_job(job['id'],status='waiting',next_run=now()+p.get('delay',5),
+                    self.db.update_job(job['id'],status='waiting',payload=p,next_run=now()+p.get('delay',5),
                         message='Результат реакции не подтверждён. Пропустим её автоматически без повторной отправки.')
             raise
         with self.db.connect() as c:
             c.execute("UPDATE reaction_tasks SET status='done',message='',updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",(now(),*key))
             c.execute('UPDATE jobs SET reacted=reacted+1,message=?,updated_at=? WHERE id=?',('Реакция 👍 отправлена.',now(),job['id']))
+        logging.getLogger('uvicorn.error.story_cloud').info(
+            'telegram_reaction_rpc_acknowledged slot=%s',getattr(self.db,'slot',1))
         return 3

@@ -6,6 +6,7 @@ import uuid
 
 from .db import now
 from .source_store import SourceStoreError
+from .diagnostics import public_view_error
 
 MAX_ACTIVE_TASKS = 20
 
@@ -64,20 +65,30 @@ def list_tasks(db):
         SUM(j.status='waiting') waiting,SUM(j.status='paused') paused,
         SUM(j.status='done') done,SUM(j.status='failed') failed,SUM(j.status='cancelled') cancelled,
         SUM(j.collected) collected,SUM(j.checked) checked,SUM(j.found) found,
-        SUM(j.viewed) viewed,SUM(j.viewed_users) viewed_users,SUM(j.unconfirmed) unconfirmed,SUM(j.reacted) reacted
+        SUM(j.viewed) viewed,SUM(j.viewed_users) viewed_users,SUM(j.unconfirmed) unconfirmed,SUM(j.reacted) reacted,
+        SUM(COALESCE(json_extract(j.payload,'$.skip_counts.already_seen'),0)) skipped_seen,
+        SUM(COALESCE(json_extract(j.payload,'$.skip_counts.previous_unknown'),0)) skipped_unknown,
+        SUM(COALESCE(json_extract(j.payload,'$.skip_counts.no_active'),0)) skipped_no_active
         FROM masslook_task_jobs m JOIN jobs j ON j.id=m.job_id GROUP BY m.task_id
         ), current AS (
         SELECT m.task_id,m.ref,j.id job_id,j.status job_status,j.message,j.next_run,j.pause_reason,
         ROW_NUMBER() OVER(PARTITION BY m.task_id ORDER BY
         CASE j.status WHEN 'running' THEN 0 WHEN 'waiting' THEN 1 WHEN 'queued' THEN 2 WHEN 'paused' THEN 3 ELSE 4 END,m.position) rank
-        FROM masslook_task_jobs m JOIN jobs j ON j.id=m.job_id)
+        FROM masslook_task_jobs m JOIN jobs j ON j.id=m.job_id), failures AS (
+        SELECT m.task_id,json_extract(j.payload,'$.last_view_error') error_json,
+        ROW_NUMBER() OVER(PARTITION BY m.task_id ORDER BY json_extract(j.payload,'$.last_view_error.at') DESC,m.position DESC) rank
+        FROM masslook_task_jobs m JOIN jobs j ON j.id=m.job_id
+        WHERE json_type(j.payload,'$.last_view_error')='object')
         SELECT t.id,t.name,t.filename,t.mode,t.max_users,t.delay,t.status control_status,t.created_at,
-        a.*,r.ref current_chat,r.job_id,r.job_status,r.message,r.next_run,r.pause_reason
+        a.*,r.ref current_chat,r.job_id,r.job_status,r.message,r.next_run,r.pause_reason,f.error_json
         FROM masslook_tasks t JOIN totals a ON a.task_id=t.id LEFT JOIN current r ON r.task_id=t.id AND r.rank=1
+        LEFT JOIN failures f ON f.task_id=t.id AND f.rank=1
         ORDER BY t.created_at DESC,t.rowid DESC LIMIT 50""")
     for row in rows:
         control = row.pop('control_status')
         row.pop('task_id', None)
+        error_json=row.pop('error_json',None)
+        row['last_view_error']=public_view_error(json.loads(error_json)) if error_json else None
         row['status'] = (control if control in ('paused', 'cancelled') else
                          'running' if row['running'] else
                          'waiting' if row['job_status'] == 'waiting' else
@@ -90,10 +101,14 @@ def task_chats(db, task_id, offset=0, limit=50):
     if not db.one('SELECT id FROM masslook_tasks WHERE id=?', (task_id,)):
         raise SourceStoreError('Задание не найдено.', 404)
     rows = db.all('''SELECT m.ref,m.position,j.id,j.status,j.message,j.collected,j.checked,j.found,
-        j.viewed,j.viewed_users,j.unconfirmed,j.reacted,j.next_run,j.pause_reason
+        j.viewed,j.viewed_users,j.unconfirmed,j.reacted,j.next_run,j.pause_reason,
+        json_extract(j.payload,'$.last_view_error') error_json
         FROM masslook_task_jobs m JOIN jobs j ON j.id=m.job_id WHERE m.task_id=?
         ORDER BY m.position LIMIT ? OFFSET ?''', (task_id, limit, offset))
     total = db.one('SELECT COUNT(*) n FROM masslook_task_jobs WHERE task_id=?', (task_id,))['n']
+    for row in rows:
+        error_json=row.pop('error_json',None)
+        row['last_view_error']=public_view_error(json.loads(error_json)) if error_json else None
     return {'chats': rows, 'total': total, 'offset': offset, 'limit': limit}
 
 

@@ -712,3 +712,25 @@ test('Task workspace and filenames are cleared when switching account',async()=>
  await h.clickAction('select-account',{slot:'2'});await h.clickAction('go-jobs');
  assert.match(h.elements['#app'].innerHTML,/own-2\.txt/);assert.doesNotMatch(h.elements['#app'].innerHTML,/own-1\.txt/);
 });
+
+test('Task cards expose the safe RPC diagnosis and distinguish previous unknown skips',async()=>{
+ const h=await harness((p,_,o)=>{
+  if(p==='/api/state'){
+   const s=taskState(Number(o.headers['X-Story-Account']));
+   s.masslook_tasks[0]={...s.masslook_tasks[0],skipped_seen:3,skipped_unknown:2,last_view_error:{code:'RPC_RESPONSE_DECODE',exception_type:'TypeNotFoundError',stage:'view_rpc',diagnostic_id:'abc123abc123',at:1}};
+   return json(s);
+  }
+  return taskNormal(p,o);
+ });
+ await h.clickAction('go-jobs');const html=h.elements['#app'].innerHTML;
+ assert.match(html,/RPC_RESPONSE_DECODE/);assert.match(html,/TypeNotFoundError/);assert.match(html,/abc123abc123/);
+ assert.match(html,/Уже просмотрено ранее: 3/);assert.match(html,/Пропущено после прежней потери ответа: 2/);
+ assert.match(html,/не засчитана и не отправляется повторно/);
+});
+
+test('RPC diagnostic fields are escaped when rendering chat results',async()=>{
+ const h=await harness((p,_,o)=>p.startsWith('/api/masslook/tasks/task-1?')?json({chats:[{ref:'@test_group',status:'waiting',checked:1,found:1,viewed:0,message:'Waiting',last_view_error:{code:'<img onerror=bad>',exception_type:'<script>bad</script>',diagnostic_id:'<svg onload=bad>'}}],total:1}):taskNormal(p,o));
+ await h.clickAction('task-chats',{id:'task-1'});const html=h.elements['#dialog'].innerHTML;
+ assert.match(html,/&lt;img/);assert.match(html,/&lt;script&gt;/);assert.match(html,/&lt;svg/);
+ assert.doesNotMatch(html,/<img onerror|<script>bad|<svg onload/);
+});

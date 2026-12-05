@@ -94,7 +94,7 @@ async def tick(db,worker):
     db.execute("UPDATE jobs SET next_run=0 WHERE status IN ('queued','waiting')")
     job_id=db.claim()
     if job_id:
-        await worker.process(job_id)
+        await worker.process(job_id,read_steps=1)
     return job_id
 
 

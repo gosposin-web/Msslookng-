@@ -15,6 +15,9 @@ from telethon.sessions import StringSession
 from .db import now
 from .account_access import AccountAccessError, inspect_account
 from .channel_posts import parse_post_link, PostForwardUncertain
+from .telegram_rpc import preserve_no_updates_decoder
+
+preserve_no_updates_decoder()
 
 
 class TelegramError(ValueError):

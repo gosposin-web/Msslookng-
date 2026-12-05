@@ -34,7 +34,7 @@ from .worker import VIEW_LIMIT_24H, Worker
 from .snapshot import SnapshotStore, SnapshotError
 from .account_access import AccountAccessError, account_error
 from .avatar import MAX_PHOTO_UPLOAD, prepare_avatar
-from .diagnostics import import_diagnostic
+from .diagnostics import import_diagnostic, public_view_error
 from .chat_files import MAX_CHAT_FILE, ChatFileError, parse_chat_file
 from .source_store import SourceStoreError, add_source as store_source, import_sources, control_import, start_scan
 from .masslook_tasks import create_task, list_tasks, task_chats, control_task
@@ -355,6 +355,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
             item = db.public_job(row)|{'total':len(p.get('user_ids',[])) if row['kind']=='view' else row['collected'],
                                        'phase':p.get('phase','gather')}
             if row['kind']=='masslook':item.update(batch_size=1,batch_pending=max(0,len(p.get('user_ids',[]))-p.get('position',0)))
+            if row['kind'] in ('masslook','view'):item['last_view_error']=public_view_error(p.get('last_view_error'))
             if row['kind']=='people_import':
                 item.update(total=len(p.get('refs',[])), processed=p.get('position',0),
                             added=p.get('added',0), rejected=p.get('rejected',0),
