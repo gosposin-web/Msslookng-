@@ -12,6 +12,7 @@ import tempfile
 import uuid
 from contextlib import AsyncExitStack,asynccontextmanager, suppress
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
@@ -27,6 +28,7 @@ from .config import Config
 from .db import DB, now
 from .accounts import AccountHub, MAX_ACCOUNTS
 from .channels import create_channel as create_owned_channel
+from .channel_posts import MAX_CHANNEL_POSTS
 from .telegram import TelegramError, TelegramGateway, normalize_chat, api_credentials
 from .worker import VIEW_LIMIT_24H, Worker
 from .snapshot import SnapshotStore, SnapshotError
@@ -148,6 +150,14 @@ class ChannelInput(BaseModel):
     username: str = Field(min_length=5,max_length=33)
     pin: bool = True
     request_id: str = Field(min_length=16,max_length=80)
+    post_links: str = Field(default='',max_length=8000)
+    hide_author: bool = False
+
+
+class UsernameCheckInput(BaseModel):
+    username: str = Field(min_length=1,max_length=33)
+    scope: Literal['profile','channel'] = 'profile'
+    channel_id: str = Field(default='',max_length=32)
 
 
 class UsernameInput(BaseModel):
@@ -348,6 +358,14 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 item.update(total=len(p.get('refs',[])), processed=p.get('position',0),
                             added=p.get('added',0), rejected=p.get('rejected',0),
                             duplicate_users=p.get('duplicate_users',0), import_errors=p.get('errors',[])[:20])
+            if row['kind']=='channel_posts':
+                results=p.get('results',[])[:MAX_CHANNEL_POSTS]
+                item.update(total=len(p.get('post_links',[])),processed=p.get('position',0),
+                            channel_title=p.get('channel_title','Канал'),
+                            published=sum(r['status']=='forwarded' for r in results),
+                            published_messages=sum(r.get('messages',0) for r in results),
+                            rejected=sum(r['status']=='skipped' for r in results),
+                            post_results=results,uncertain_post=bool(p.get('sending')))
             jobs.append(item)
         cooldown=db.one("SELECT value FROM runtime WHERE key='telegram_wait_until'")
         head=db.one("SELECT id,status,message FROM jobs WHERE kind='masslook' AND status IN ('queued','running','waiting','paused') ORDER BY created_at,rowid LIMIT 1")
@@ -362,7 +380,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                            SUM(j.status='done') done,SUM(j.status='failed') failed,SUM(j.status='cancelled') cancelled
                            FROM source_imports i JOIN source_import_jobs ij ON ij.import_id=i.id
                            JOIN jobs j ON j.id=ij.job_id GROUP BY i.id ORDER BY i.created_at DESC,i.rowid DESC LIMIT 5''')
-        payload={'account':db.public_account(),'accounts':hub.public_accounts(),'active_account':db.slot,'max_accounts':MAX_ACCOUNTS,'module_version':2,
+        payload={'account':db.public_account(),'accounts':hub.public_accounts(),'active_account':db.slot,'max_accounts':MAX_ACCOUNTS,'module_version':2,'workspace_version':1,
                 'proxy':hub.proxy_store.selected(db.slot),
                 'channels':db.all('SELECT id,title,username,created_at FROM channels ORDER BY created_at DESC LIMIT 100'),
                 'sources':sources,'jobs':jobs,'events':db.all('SELECT * FROM events ORDER BY id DESC LIMIT 50'),
@@ -483,7 +501,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
         return JSONResponse(payload,status_code=status,
                             headers={'Retry-After':str(error.retry_after)} if error.retry_after else {})
 
-    async def profile_action(operation, *, mutation=False):
+    async def profile_action(operation, *, mutation=False, result_key='account'):
         need_account()
         if gateway.lock.locked():
             raise HTTPException(409,'Аккаунт занят другим действием. Дождитесь его окончания или приостановите задание.')
@@ -499,7 +517,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 # Profile reads update the durable cache too.
                 if storage:
                     await storage.flush()
-                return {'ok':True,'account':profile}
+                return {'ok':True,result_key:profile}
         except HTTPException:
             raise
         except SnapshotError as exc:
@@ -534,7 +552,8 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 if storage:
                     await storage.flush()
                 async with asyncio.timeout(90):
-                    result=await create_owned_channel(db,gateway,storage,body.title,body.about,body.username,body.pin,body.request_id)
+                    result=await create_owned_channel(db,gateway,storage,body.title,body.about,body.username,body.pin,body.request_id,
+                                                      body.post_links,body.hide_author)
                 if storage:
                     await storage.flush()
                 return result
@@ -542,6 +561,11 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
             raise HTTPException(503,str(exc)) from None
         except Exception as exc:
             return error_response(exc)
+
+    @app.post('/api/account/username/check')
+    async def username_check(body: UsernameCheckInput,login=Depends(authenticated)):
+        return await profile_action(lambda:gateway.username_availability(body.username,body.scope,body.channel_id),
+                                    result_key='username_check')
 
     @app.post('/api/account/channels/{channel_id}/username')
     async def channel_username(channel_id: str,body: UsernameInput,login=Depends(authenticated)):

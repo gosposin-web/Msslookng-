@@ -8,13 +8,14 @@ from telethon.errors import FloodWaitError
 from .account_access import AccountAccessError, account_error
 from .db import now
 from .snapshot import SnapshotError
+from .channel_posts import parse_post_links
 
 
 def public_channel(row):
     return {key:row[key] for key in ('id','title','username','created_at')}
 
 
-async def create_channel(db,gateway,storage,title,about,username,pin,request_id):
+async def create_channel(db,gateway,storage,title,about,username,pin,request_id,post_links='',hide_author=False):
     title=title.strip()
     username=username.strip().removeprefix('@')
     if not title or len(title)>128 or '\x00' in title+about:
@@ -26,7 +27,11 @@ async def create_channel(db,gateway,storage,title,about,username,pin,request_id)
     account=db.account()
     if not account:
         raise AccountAccessError('ACCOUNT_REQUIRED','Сначала подключите аккаунт.')
-    fingerprint=hashlib.sha256(json.dumps([account['user_id'],title,about,username,pin],ensure_ascii=False).encode()).hexdigest()
+    links=parse_post_links(post_links)
+    settings=[account['user_id'],title,about,username,pin]
+    if links:
+        settings.extend([links,bool(hide_author)])
+    fingerprint=hashlib.sha256(json.dumps(settings,ensure_ascii=False).encode()).hexdigest()
     previous=db.one('SELECT * FROM channel_requests WHERE id=?',(request_id,))
     channel=None
     if previous:
@@ -86,6 +91,14 @@ async def create_channel(db,gateway,storage,title,about,username,pin,request_id)
     row=db.one('SELECT * FROM channels WHERE id=?',(channel['id'],))
     result={'ok':True,'channel':public_channel(row),'account':db.public_account(),'pinned':pinned,
             'warning':warning,'replayed':False}
-    db.execute("UPDATE channel_requests SET status='done',result=? WHERE id=?",(json.dumps(result,ensure_ascii=False),request_id))
+    with db.connect() as c:
+        if links:
+            job_id='channel-posts-'+hashlib.sha256(request_id.encode()).hexdigest()
+            payload={'channel_id':channel['id'],'channel_title':channel['title'],'post_links':links,
+                     'hide_author':bool(hide_author),'position':0,'results':[]}
+            c.execute("""INSERT OR IGNORE INTO jobs(id,kind,status,payload,created_at,updated_at)
+                         VALUES(?,'channel_posts','queued',?,?,?)""",(job_id,json.dumps(payload),now(),now()))
+            result.update(posts_job_id=job_id,posts_total=len(links))
+        c.execute("UPDATE channel_requests SET status='done',result=? WHERE id=?",(json.dumps(result,ensure_ascii=False),request_id))
     db.event('Канал создан.'+(' Закреплён в профиле.' if pinned else ''))
     return result

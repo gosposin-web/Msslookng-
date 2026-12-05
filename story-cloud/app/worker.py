@@ -9,6 +9,7 @@ from .db import now
 from .telegram import friendly_error, PersonLookupError, TelegramError, ViewNotConfirmedError
 from .snapshot import SnapshotError
 from .account_access import account_error
+from .channel_posts import process_posts
 
 ACTIVE = ('queued','running','waiting','paused')
 TERMINAL = ('done','failed','cancelled')
@@ -80,7 +81,8 @@ class Worker:
                     await self.storage.flush()
                 self.ensure_snapshot(job)
                 async with asyncio.timeout(45):
-                    action = {'scan':self.scan,'masslook':self.masslook,'view':self.view,'people_import':self.import_people}.get(job['kind'])
+                    action = {'scan':self.scan,'masslook':self.masslook,'view':self.view,
+                              'people_import':self.import_people,'channel_posts':self.channel_posts}.get(job['kind'])
                     if not action:
                         raise TelegramError('Неизвестный тип задания. Обновите приложение.')
                     delay = await action(job)
@@ -95,7 +97,7 @@ class Worker:
                 self.db.update_job(job_id,status='paused',message=str(exc))
         except sqlite3.OperationalError:
             if self.db.running(job_id):
-                if job['kind'] in ('view','masslook'):
+                if job['kind'] in ('view','masslook','channel_posts'):
                     self.db.update_job(job_id,status='paused',message='Не удалось сохранить результат. Проверьте его перед продолжением.')
                 else:
                     retries=job['retries']+1
@@ -105,6 +107,10 @@ class Worker:
             # Exact server-requested minimum. Resume cannot clear this deadline.
             self.wait_for_telegram(job_id,exc.seconds)
         except (TimeoutError,ConnectionError,OSError) as exc:
+            if job['kind']=='channel_posts' and self.db.job(job_id)['payload'].get('sending'):
+                if self.db.running(job_id):
+                    self.db.update_job(job_id,status='paused',message='Пост мог быть отправлен. При продолжении пропустим его без повтора.')
+                return
             retries = job['retries']+1
             if self.db.running(job_id):
                 self.db.update_job(job_id,status='waiting' if retries<=3 else 'failed',
@@ -127,6 +133,9 @@ class Worker:
                 self.db.update_job(job_id,status='failed',message=message)
                 self.db.event(message,job_id,'error')
                 logging.getLogger('story_cloud.worker').warning('job_failed kind=%s exception=%s code=%s',job['kind'],type(exc).__name__,error.code)
+
+    async def channel_posts(self, job):
+        return await process_posts(self,job)
 
     async def scan(self, job):
         p = job['payload']

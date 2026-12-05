@@ -14,6 +14,7 @@ from telethon.sessions import StringSession
 
 from .db import now
 from .account_access import AccountAccessError, inspect_account
+from .channel_posts import parse_post_link, PostForwardUncertain
 
 
 class TelegramError(ValueError):
@@ -327,6 +328,42 @@ class TelegramGateway:
             me = await inspect_account(client)
         return self.cache_profile(me)
 
+    async def username_availability(self, username, scope='profile', channel_id=''):
+        username = username.strip().removeprefix('@')
+        base = {'username': username, 'scope': scope, 'available': False}
+        pattern = r'[A-Za-z][A-Za-z0-9_]{4,31}' if scope == 'channel' else r'[A-Za-z0-9_]{5,32}'
+        if not re.fullmatch(pattern, username):
+            return base | {'status': 'invalid', 'message': 'Нужны 5–32 латинские буквы, цифры или _. Для канала первая — буква.'}
+        client = await self.client_for_account()
+        if scope == 'profile':
+            me = await inspect_account(client)
+            if username.casefold() == (me.username or '').casefold():
+                return base | {'available': True, 'status': 'current', 'message': 'Этот username уже установлен у вашего аккаунта.'}
+            request = functions.account.CheckUsernameRequest(username)
+        else:
+            peer = types.InputChannelEmpty()
+            if channel_id:
+                channel = self.db.one('SELECT * FROM channels WHERE id=?', (channel_id,))
+                if not channel:
+                    raise AccountAccessError('CHANNEL_NOT_FOUND', 'Канал не найден у выбранного аккаунта.')
+                if username.casefold() == (channel['username'] or '').casefold():
+                    return base | {'available': True, 'status': 'current', 'message': 'Этот username уже установлен у вашего канала.'}
+                peer = self.channel_peer(channel)
+            request = functions.channels.CheckUsernameRequest(channel=peer, username=username)
+        try:
+            available = await client(request)
+        except errors.UsernameOccupiedError:
+            return base | {'status': 'occupied', 'message': 'Username уже занят.'}
+        except errors.UsernamePurchaseAvailableError:
+            return base | {'status': 'purchase_required', 'message': 'Telegram предлагает этот username только для покупки.'}
+        except errors.UsernameInvalidError:
+            return base | {'status': 'invalid', 'message': 'Telegram не принимает этот username.'}
+        if available is True:
+            return base | {'available': True, 'status': 'available', 'message': 'Username свободен сейчас. Проверка не резервирует его.'}
+        if available is False:
+            return base | {'status': 'occupied', 'message': 'Username недоступен для назначения.'}
+        raise AccountAccessError('USERNAME_CHECK_FAILED', 'Telegram не вернул результат проверки username.')
+
     async def change_avatar(self, photo, thumbnail):
         client = await self.client_for_account()
         me = await inspect_account(client)
@@ -390,6 +427,67 @@ class TelegramGateway:
         return {'id':str(channel.id),'title':channel.title,'username':channel.username,
                 'peer':self.cipher.encrypt(json.dumps({'id':channel.id,'hash':channel.access_hash}).encode())}
 
+    async def prepare_channel_post(self, link):
+        parsed = parse_post_link(link)
+        client = await self.client_for_account()
+        try:
+            source = await client.get_entity(int(parsed.ref) if parsed.ref.startswith('-') else parsed.ref)
+        except (ValueError, errors.ChannelInvalidError, errors.PeerIdInvalidError):
+            if not parsed.ref.startswith('-'):
+                raise AccountAccessError('POST_SOURCE_UNAVAILABLE', 'Исходный канал недоступен этому аккаунту.') from None
+            source = None
+            async for dialog in client.iter_dialogs(limit=1000):
+                if dialog.id == int(parsed.ref):
+                    source = dialog.entity
+                    break
+            if source is None:
+                raise AccountAccessError('POST_SOURCE_UNAVAILABLE', 'Аккаунт не имеет доступа к исходному каналу.')
+        if not isinstance(source, (types.Channel, types.Chat)):
+            raise AccountAccessError('POST_SOURCE_INVALID', 'Ссылка должна вести на публикацию канала или группы.')
+        if getattr(source, 'noforwards', False):
+            raise AccountAccessError('POST_PROTECTED', 'В исходном чате запрещена пересылка публикаций.')
+        message = await client.get_messages(source, ids=parsed.message_id)
+        if not isinstance(message, types.Message):
+            raise AccountAccessError('POST_NOT_FOUND', 'Публикация удалена или недоступна этому аккаунту.')
+        messages = [message]
+        if message.grouped_id and not parsed.single:
+            nearby = await client.get_messages(source, limit=20, min_id=max(0, message.id-10),
+                                               max_id=min(2147483647, message.id+11))
+            messages += [m for m in nearby if isinstance(m, types.Message) and m.grouped_id == message.grouped_id]
+        messages = sorted({m.id: m for m in messages}.values(), key=lambda m: m.id)
+        if len(messages) > 10 or any(getattr(m, 'noforwards', False) for m in messages):
+            raise AccountAccessError('POST_PROTECTED', 'Telegram не разрешает переслать эту публикацию.')
+        if isinstance(source, types.Channel):
+            if not source.access_hash:
+                raise AccountAccessError('POST_SOURCE_UNAVAILABLE', 'Не удалось получить доступ к исходному каналу.')
+            peer = {'kind': 'channel', 'id': source.id, 'hash': source.access_hash}
+        else:
+            peer = {'kind': 'chat', 'id': source.id}
+        return {'peer': self.cipher.encrypt(json.dumps(peer).encode()).hex(),
+                'ids': [m.id for m in messages], 'keys': [f'{peer["kind"]}:{source.id}:{m.id}' for m in messages]}
+
+    async def forward_channel_post(self, channel_id, plan, hide_author, random_ids):
+        channel = self.db.one('SELECT * FROM channels WHERE id=?', (channel_id,))
+        if not channel:
+            raise AccountAccessError('CHANNEL_NOT_FOUND', 'Канал не найден у выбранного аккаунта.')
+        target = self.channel_peer(channel)
+        source = json.loads(self.cipher.decrypt(bytes.fromhex(plan['peer'])))
+        peer = (types.InputPeerChannel(source['id'], source['hash']) if source['kind'] == 'channel'
+                else types.InputPeerChat(source['id']))
+        client = await self.client_for_account()
+        result = await client(functions.messages.ForwardMessagesRequest(
+            from_peer=peer, id=plan['ids'], random_id=random_ids,
+            to_peer=types.InputPeerChannel(target.channel_id, target.access_hash), drop_author=bool(hide_author)))
+        updates = getattr(result, 'updates', [])
+        mapped = {u.random_id for u in updates if isinstance(u, types.UpdateMessageID) and u.id > 0}
+        delivered = {u.message.id for u in updates if isinstance(u, types.UpdateNewChannelMessage)
+                     and isinstance(u.message, types.Message) and u.message.id > 0
+                     and getattr(u.message.peer_id, 'channel_id', None) == target.channel_id}
+        if (set(random_ids).issubset(mapped) or len(delivered) == len(plan['ids'])
+                or (len(plan['ids']) == 1 and isinstance(result, types.UpdateShortSentMessage) and result.id > 0)):
+            return len(plan['ids'])
+        raise PostForwardUncertain()
+
     async def channel_username(self, channel_id, username):
         channel=self.db.one('SELECT * FROM channels WHERE id=?',(channel_id,))
         if not channel:
@@ -399,7 +497,9 @@ class TelegramGateway:
             raise AccountAccessError('CHANNEL_USERNAME_INVALID','Введите username канала: 5–32 символа, первая — латинская буква.')
         client=await self.client_for_account()
         try:
-            await client(functions.channels.UpdateUsernameRequest(channel=self.channel_peer(channel),username=username))
+            confirmed=await client(functions.channels.UpdateUsernameRequest(channel=self.channel_peer(channel),username=username))
+            if confirmed is not True:
+                raise AccountAccessError('CHANNEL_USERNAME_NOT_CONFIRMED','Telegram не подтвердил изменение username канала.')
         except errors.UsernameNotModifiedError:
             pass
         self.db.execute('UPDATE channels SET username=? WHERE id=?',(username.lower(),channel_id))

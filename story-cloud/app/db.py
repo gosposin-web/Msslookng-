@@ -225,6 +225,10 @@ class DB:
         # A view RPC might have succeeded before a crash. Do not silently repeat it.
         self.execute("UPDATE jobs SET status='paused',message='Сервер перезапущен. Проверьте результат и продолжите вручную.',updated_at=? WHERE status='running' AND kind IN ('view','masslook')", (now(),))
         self.execute("UPDATE jobs SET status='queued',updated_at=? WHERE status='running' AND kind IN ('scan','people_import')", (now(),))
+        self.execute("""UPDATE jobs SET status=CASE WHEN json_type(payload,'$.sending') IS NULL THEN 'queued' ELSE 'paused' END,
+                        message=CASE WHEN json_type(payload,'$.sending') IS NULL THEN 'Перенос постов продолжен после перезапуска.'
+                        ELSE 'Пост мог быть отправлен. При продолжении пропустим его без повтора.' END,updated_at=?
+                        WHERE status='running' AND kind='channel_posts'""",(now(),))
         self.cleanup_terminal_masslook()
 
     def public_job(self, row):

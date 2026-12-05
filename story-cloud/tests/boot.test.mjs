@@ -6,7 +6,7 @@ import {webcrypto} from 'node:crypto';
 
 const source=await readFile(new URL('../app/static/app.js',import.meta.url),'utf8');
 const healthy={ok:true,service:'story-cloud',ready:true};
-const emptyState={account:null,proxy:null,accounts:[],active_account:1,max_accounts:15,module_version:2,sources:[],jobs:[],events:[],stats:{people:0,active:0,views_24h:0},view_limit_24h:200};
+const emptyState={account:null,proxy:null,accounts:[],active_account:1,max_accounts:15,module_version:2,workspace_version:1,sources:[],jobs:[],events:[],stats:{people:0,active:0,views_24h:0},view_limit_24h:200};
 const json=(data,status=200,headers={})=>Response.json(data,{status,headers});
 
 // Run the actual browser script with a small DOM boundary and a controllable clock.
@@ -314,21 +314,22 @@ function scopedNormal(path,options){
  return normal(path);
 }
 
-test('ZAVOD renders four navigation tabs and fifteen account slots',async()=>{
+test('ZAVOD separates channels and renders five mobile tabs with fifteen account slots',async()=>{
  const h=await harness((p,_,o)=>scopedNormal(p,o));
  const html=h.elements['#app'].innerHTML;
  assert.match(html,/ZAVOD/);assert.doesNotMatch(html,/лупа|stories workspace|hero-card|Первые шаги/);
  assert.match(html,/id='account-picker'/);
  assert.equal((html.match(/<option value='(?:[1-9]|1[0-5])'/g)||[]).length,15);
  const mobile=html.slice(html.indexOf("class='mobile-nav'"));
- assert.equal((mobile.match(/data-tab=/g)||[]).length,4);
+ assert.equal((mobile.match(/data-tab=/g)||[]).length,5);
  assert.match(html,/Premium/);
  await h.clickAction('go-account');
  const profile=h.elements['#app'].innerHTML;
  assert.match(profile,/2 из 15 подключено/);
  assert.match(profile,/id='profile-about-form'/);
  assert.match(profile,/id='profile-channel-form'/);
- assert.match(profile,/id='channel-create-form'/);
+ assert.doesNotMatch(profile,/id='channel-create-form'/);
+ await h.clickAction('go-channels');assert.match(h.elements['#app'].innerHTML,/id='channel-create-form'/);
 });
 
 test('Account switching clears selection and filters and scopes subsequent writes',async()=>{
@@ -474,6 +475,7 @@ test('The previous five-account module stays behind the backend update guard',as
 
 test('Proxy controls work before tdata import and keep sharing an explicit choice',async()=>{
  const h=await harness(normal);await h.clickAction('go-account');
+ await h.clickAction('account-pane',{pane:'proxy'});
  const html=h.elements['#app'].innerHTML;
  assert.match(html,/proxy-assignment-form/);assert.match(html,/1 прокси = 1 аккаунт/);
  await h.clickAction('add-proxy');const form=h.elements['#dialog'].innerHTML;
@@ -585,4 +587,63 @@ test('The blocked chat queue explains its pause and resumes only the selected ac
  assert.equal(req.options.headers['X-Story-Account'],'2');assert.equal(req.options.headers['X-CSRF-Token'],'test-csrf');
  assert.deepEqual(JSON.parse(req.options.body),{action:'resume'});
  assert.doesNotMatch(h.elements['#app'].innerHTML,/Очередь чатов на паузе/);
+});
+
+test('Channel creation includes post links and explicit author mode for the selected account',async()=>{
+ const h=await harness((p,_,o)=>p==='/api/account/channels'?json({channel:{title:'Канал',username:'new_channel'},posts_job_id:'post-job',posts_total:2}):scopedNormal(p,o));
+ await h.clickAction('select-account',{slot:'2'});await h.clickAction('go-channels');
+ const html=h.elements['#app'].innerHTML;
+ assert.match(html,/name='post_links'/);assert.match(html,/name='hide_author' type='checkbox'>/);assert.match(html,/data-action='check-username'/);
+ await h.submitForm('channel-create-form',{request_id:'posts-request-stable',title:'Канал',username:'new_channel',post_links:'https://t.me/source/1\nhttps://t.me/source/2',hide_author:'on'});
+ const req=h.requests.find(r=>r.path==='/api/account/channels'),body=JSON.parse(req.options.body);
+ assert.equal(body.hide_author,true);assert.equal(body.post_links.split('\n').length,2);
+ assert.equal(req.options.headers['X-Story-Account'],'2');assert.match(h.elements['#dialog'].innerHTML,/Открыть перенос постов/);
+});
+
+test('Username availability is read separately and cannot apply an outdated result',async()=>{
+ let release;
+ const h=await harness((p,_,o)=>p==='/api/account/username/check'?new Promise(resolve=>release=resolve):scopedNormal(p,o));
+ const result={textContent:'',dataset:{}},field={value:'@old_candidate'};
+ const form={dataset:{channel:'70001'},elements:{username:field},isConnected:true,querySelector:()=>result};
+ const target={dataset:{scope:'channel'},disabled:false,isConnected:true,closest:()=>form};
+ h.context.usernameTestTarget=target;
+ const pending=vm.runInContext('checkUsername(usernameTestTarget)',h.context);await h.settle();
+ const req=h.requests.find(r=>r.path==='/api/account/username/check');
+ assert.deepEqual(JSON.parse(req.options.body),{username:'@old_candidate',scope:'channel',channel_id:'70001'});
+ assert.equal(req.options.headers['X-CSRF-Token'],'test-csrf');
+ field.value='@new_candidate';result.textContent='';form.dataset.usernameProbe='';
+ release(json({username_check:{available:true,status:'available',message:'Old name available'}}));await pending;
+ assert.equal(result.textContent,'');assert.equal(target.disabled,false);
+});
+
+test('Username checks display unavailable and purchase results without changing the profile',async()=>{
+ const h=await harness((p,_,o)=>p==='/api/account/username/check'?json({username_check:{available:false,status:'purchase_required',message:'Только для покупки'}}):scopedNormal(p,o));
+ const result={textContent:'',dataset:{}},form={dataset:{},elements:{username:{value:'paid_name'}},isConnected:true,querySelector:()=>result};
+ h.context.usernameTestTarget={dataset:{scope:'profile'},disabled:false,isConnected:true,closest:()=>form};
+ await vm.runInContext('checkUsername(usernameTestTarget)',h.context);
+ assert.equal(result.dataset.state,'purchase_required');assert.match(result.textContent,/покупки/);
+ assert(!h.requests.some(r=>r.path==='/api/account/profile/username'));
+});
+
+test('Channel forms retain drafts when background state is refreshed',async()=>{
+ const h=await harness((p,_,o)=>scopedNormal(p,o));await h.clickAction('go-channels');
+ h.elements['#app'].innerHTML+='DRAFT_MARKER';const before=h.elements['#app'].innerHTML;
+ await h.poll();assert.equal(h.elements['#app'].innerHTML,before);
+});
+
+test('Post job cards separate published posts from story view counters and escape outcomes',async()=>{
+ const h=await harness(normal);
+ const html=vm.runInContext(`jobCard({id:'posts',kind:'channel_posts',status:'paused',channel_title:'<script>',total:2,checked:1,published:1,published_messages:3,rejected:0,unconfirmed:0,uncertain_post:true,post_results:[{link:'<img src=x>',status:'forwarded',message:'<script>bad</script>'}]})`,h.context);
+ assert.match(html,/Публикации канала/);assert.match(html,/Перенесено: 1/);assert.match(html,/Сообщений: 3/);
+ assert.match(html,/пропущен без повторной пересылки/);assert.doesNotMatch(html,/Подтверждено просмотров|<script>|<img src=x>/);
+});
+
+
+test('An earlier fifteen-account server remains usable while new server controls are pending',async()=>{
+ const h=await harness((p,_,o)=>p==='/api/state'?json({...scopedState(Number(o.headers['X-Story-Account'])),workspace_version:undefined}):scopedNormal(p,o));
+ await h.clickAction('go-channels');
+ const html=h.elements['#app'].innerHTML;
+ assert.match(html,/id='channel-create-form'/);assert.match(html,/после обновления сервера/);
+ assert.doesNotMatch(html,/name='post_links'|data-action='check-username'/);
+ assert.equal(h.intervals.size,1);
 });
