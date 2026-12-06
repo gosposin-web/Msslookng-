@@ -31,6 +31,7 @@ from .channels import create_channel as create_owned_channel
 from .channel_posts import MAX_CHANNEL_POSTS
 from .telegram import TelegramError, TelegramGateway, normalize_chat, api_credentials
 from .worker import VIEW_LIMIT_24H, Worker
+from .policy import REACTION_LIMIT_24H, REACTION_POLICY_VERSION
 from .snapshot import SnapshotStore, SnapshotError
 from .account_access import AccountAccessError, account_error
 from .avatar import MAX_PHOTO_UPLOAD, prepare_avatar
@@ -384,13 +385,15 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                            JOIN jobs j ON j.id=ij.job_id
                            WHERE NOT EXISTS(SELECT 1 FROM masslook_tasks t WHERE t.request_id='legacy_'||i.id)
                            GROUP BY i.id ORDER BY i.created_at DESC,i.rowid DESC LIMIT 5''')
+        budget=db.view_budget()
         payload={'account':db.public_account(),'accounts':hub.public_accounts(),'active_account':db.slot,'max_accounts':MAX_ACCOUNTS,'module_version':2,'workspace_version':1,'task_version':3,
                 'proxy':hub.proxy_store.selected(db.slot),
                 'channels':db.all('SELECT id,title,username,created_at FROM channels ORDER BY created_at DESC LIMIT 100'),
                 'sources':sources,'jobs':jobs,'events':db.all('SELECT * FROM events ORDER BY id DESC LIMIT 50'),
                 'job_counts':job_counts,'job_total':sum(job_counts.values()),'source_imports':imports,'queue_pause':queue_pause,
                 'masslook_tasks':list_tasks(db),
-                'stats':{'people':counts['people'],'active':counts['active'],'views_24h':db.one('SELECT COUNT(*) n FROM views WHERE viewed_at>?',(now()-86400,))['n']},
+                'stats':{'people':counts['people'],'active':counts['active'],'views_24h':budget['confirmed']},
+                'view_budget':budget,'reaction_limit_24h':REACTION_LIMIT_24H,'reaction_policy_version':REACTION_POLICY_VERSION,
                 'view_limit_24h':VIEW_LIMIT_24H,'cooldown_until':cooldown['value'] if cooldown else 0,
                 'telegram_api_configured':bool(config.telegram_api_id and config.telegram_api_hash) or config.public_api_defaults,
                 'telegram_api_mode':'custom' if config.telegram_api_id and config.telegram_api_hash else 'public' if config.public_api_defaults else 'required',

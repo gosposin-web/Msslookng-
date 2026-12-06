@@ -403,10 +403,13 @@ class TelegramGateway:
                         (int(premium),now(),person['user_id']))
         return premium
 
-    async def react_story(self, person, story_id):
+    async def react_story(self, person, story_id, emoji='👍'):
+        from .policy import DEFAULT_REACTION, ALTERNATING_REACTIONS
+        if emoji not in (DEFAULT_REACTION,*ALTERNATING_REACTIONS):
+            raise TelegramError('Эта реакция не входит в список обычных реакций.')
         client=await self.client_for_account()
         await client(functions.stories.SendReactionRequest(peer=self.peer(person),story_id=story_id,
-                     reaction=types.ReactionEmoji(emoticon='👍'),add_to_recent=False))
+                     reaction=types.ReactionEmoji(emoticon=emoji),add_to_recent=False))
 
     def channel_peer(self, channel):
         data=json.loads(self.cipher.decrypt(channel['peer']))

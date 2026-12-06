@@ -65,7 +65,7 @@ async def test_uncertain_reaction_continues_automatically_without_resending(setu
     client,db,gateway,worker,config=setup
     login(client);account(db,config);target(db,gateway)
     async def status(person): return False
-    async def fail(person,story_id):
+    async def fail(person,story_id,emoji='👍'):
         gateway.reactions.append((person['user_id'],story_id))
         raise TimeoutError('synthetic lost reply')
     gateway.premium_for_person=status;gateway.react_story=fail
@@ -91,7 +91,7 @@ async def test_reaction_intent_is_saved_before_rpc_and_flood_wait_is_respected(s
             row=db.one('SELECT status FROM reaction_tasks')
             if row and row['status']=='sending': saved.append(True)
     worker.storage=Storage()
-    async def react(person,story_id):
+    async def react(person,story_id,emoji='👍'):
         assert saved
         raise errors.FloodWaitError(None,capture=60)
     gateway.react_story=react

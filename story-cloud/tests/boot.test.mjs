@@ -456,7 +456,7 @@ test('Batch mode uses an explicit view endpoint and file import can keep collect
  assert.equal(req.options.method,'POST');assert.deepEqual(JSON.parse(req.options.body),{delay:15});
  assert.equal(h.requests.some(r=>r.path.endsWith('/scan')),false);
  await h.clickAction('import-chats');const html=h.elements['#dialog'].innerHTML;
- assert.match(html,/name='auto_view' checked/);assert.match(html,/пачками по 5/);
+ assert.match(html,/name='auto_view' checked/);assert.match(html,/Сразу смотреть найденные истории/);
  assert.match(html,/только сбор и проверка историй без просмотра/);
 });
 
@@ -733,4 +733,42 @@ test('RPC diagnostic fields are escaped when rendering chat results',async()=>{
  await h.clickAction('task-chats',{id:'task-1'});const html=h.elements['#dialog'].innerHTML;
  assert.match(html,/&lt;img/);assert.match(html,/&lt;script&gt;/);assert.match(html,/&lt;svg/);
  assert.doesNotMatch(html,/<img onerror|<script>bad|<svg onload/);
+});
+
+test('Quota card explains account-wide unknown stories separately from a task total',async()=>{
+ const h=await harness((p,_,o)=>{
+  if(p==='/api/state')return json({...taskState(1),view_limit_24h:777,reaction_policy_version:2,stats:{people:1970,active:86,views_24h:111},view_budget:{scope:'account',limit:777,confirmed:111,unconfirmed:89,used:200,remaining:577}});
+  return taskNormal(p,o);
+ });
+ assert.match(h.elements['#app'].innerHTML,/200<small> \/ 777/);
+ assert.match(h.elements['#app'].innerHTML,/каждому второму|Каждому второму/);
+ await h.clickAction('go-jobs');const html=h.elements['#app'].innerHTML;
+ assert.match(html,/Квота аккаунта за 24 часа/);assert.match(html,/200 \/ 777/);
+ assert.match(html,/Подтверждено: <b>111/);assert.match(html,/Историй без подтверждения: <b>89/);
+ assert.match(html,/Осталось: <b>577/);assert.match(html,/Карточки ниже показывают результаты отдельных заданий/);
+});
+
+test('A quota from the previous account disappears while another account is loading',async()=>{
+ let resolve;const pending=new Promise(r=>resolve=r);
+ const h=await harness((p,_,o)=>{
+  if(p==='/api/state'){
+   const slot=Number(o.headers['X-Story-Account']);
+   return slot===2?pending:json({...taskState(1),view_limit_24h:777,view_budget:{limit:777,confirmed:111,unconfirmed:89,used:200,remaining:577}});
+  }
+  return taskNormal(p,o);
+ });
+ assert.match(h.elements['#app'].innerHTML,/Осталось: <b>577/);
+ const switching=h.clickAction('select-account',{slot:'2'});await h.settle();
+ assert.doesNotMatch(h.elements['#app'].innerHTML,/Осталось: <b>577/);
+ resolve(json({...taskState(2),view_limit_24h:777,view_budget:{limit:777,confirmed:52,unconfirmed:148,used:200,remaining:577}}));
+ await switching;
+ assert.match(h.elements['#app'].innerHTML,/Подтверждено: <b>52/);
+ assert.doesNotMatch(h.elements['#app'].innerHTML,/Подтверждено: <b>111/);
+});
+
+test('Compatible UI keeps the old policy and actual budget until the backend upgrade',async()=>{
+ const h=await harness((p,_,o)=>p==='/api/state'?json(taskState(1)):taskNormal(p,o));
+ const html=h.elements['#app'].innerHTML;
+ assert.match(html,/Premium — только просмотр/);assert.doesNotMatch(html,/Каждому второму/);
+ assert.match(html,/<small> \/ 200/);assert.doesNotMatch(html,/\/ 777/);
 });

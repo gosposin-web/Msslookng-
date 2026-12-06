@@ -12,10 +12,10 @@ from .snapshot import SnapshotError
 from .account_access import account_error
 from .channel_posts import process_posts
 from .diagnostics import view_diagnostic
+from .policy import VIEW_LIMIT_24H, REACTION_LIMIT_24H, author_reaction
 
 ACTIVE = ('queued','running','waiting','paused')
 TERMINAL = ('done','failed','cancelled')
-VIEW_LIMIT_24H = 200
 STORY_BATCH_SIZE = 1
 SCAN_PAGE_SIZE = 100
 READ_QUANTUM_STEPS = 8
@@ -70,15 +70,16 @@ class Worker:
         if not self.db.account():return
         counts={row['status']:row['n'] for row in self.db.all(
             "SELECT status,COUNT(*) n FROM jobs WHERE kind='masslook' GROUP BY status")}
-        acknowledged=self.db.one('SELECT COUNT(*) n FROM views WHERE viewed_at>?',(now()-86400,))['n']
-        attempts=self.db.one('SELECT COUNT(*) n FROM view_attempts WHERE created_at>?',(now()-86400,))['n']
+        budget=self.db.view_budget()
+        acknowledged=budget['confirmed']
+        attempts=budget['unconfirmed']
         head=self.db.one("SELECT status,next_run,pause_reason FROM jobs WHERE kind='masslook' AND status IN ('queued','running','waiting','paused') ORDER BY created_at,rowid LIMIT 1")
         reason=(head or {}).get('pause_reason','')
         if reason not in ('','manual','storage','storage_error','account','daily_limit'):reason='other'
         logging.getLogger('uvicorn.error.story_cloud').info(
-            'telegram_queue_recovered slot=%s acknowledged_today=%s attempts_today=%s queued=%s waiting=%s paused=%s next_wait_seconds=%s pause_reason=%s',
+            'telegram_queue_recovered slot=%s acknowledged_today=%s attempts_today=%s queued=%s waiting=%s paused=%s next_wait_seconds=%s pause_reason=%s view_limit=%s used=%s remaining=%s',
             getattr(self.db,'slot',1),acknowledged,attempts,counts.get('queued',0),counts.get('waiting',0),counts.get('paused',0),
-            max(0,(head or {}).get('next_run',0)-now()),reason or 'none')
+            max(0,(head or {}).get('next_run',0)-now()),reason or 'none',budget['limit'],budget['used'],budget['remaining'])
 
     def wait_for_telegram(self,job_id,seconds):
         seconds=max(1,int(seconds))
@@ -385,14 +386,12 @@ class Worker:
         account=self.db.account()
         if not account:
             raise TelegramError('Аккаунт отключён.')
-        recent=self.db.one('SELECT COUNT(*) n FROM views WHERE account_id=? AND viewed_at>?',
-                           (account['user_id'],now()-86400))['n']
-        recent+=self.db.one('SELECT COUNT(*) n FROM view_attempts WHERE account_id=? AND created_at>?',
-                           (account['user_id'],now()-86400))['n']
+        budget=self.db.view_budget(account['user_id'])
+        recent=budget['used']
         if recent>=VIEW_LIMIT_24H:
             deadline=self.db.view_limit_deadline(account['user_id'])
             self.db.update_job(job['id'],status='waiting',pause_reason='daily_limit',next_run=deadline,
-                message='Достигнут лимит 200 историй за 24 часа. Продолжим автоматически, когда освободится лимит.')
+                message=f'Внутренний лимит всего аккаунта: {recent}/{VIEW_LIMIT_24H} историй за 24 часа. Подтверждено: {budget["confirmed"]}; без подтверждения: {budget["unconfirmed"]}. Продолжим автоматически, когда освободится место.')
             return 0
         person=self.db.one('SELECT * FROM people WHERE user_id=?',(p['user_ids'][position],))
         count=0
@@ -479,11 +478,15 @@ class Worker:
                         c.execute('DELETE FROM view_attempts WHERE account_id=? AND user_id=? AND story_id=?',
                                   (account['user_id'],person['user_id'],story_id))
                     current=c.execute('SELECT status FROM jobs WHERE id=?',(job['id'],)).fetchone()
-                    if p.get('auto_react',False) and premium is False and current and current['status'] in ('running','paused'):
+                    if p.get('auto_react',False) and current and current['status'] in ('running','paused'):
+                        sequence_key='reaction_author_sequence:'+account['user_id']
+                        c.execute('INSERT INTO runtime VALUES(?,1) ON CONFLICT(key) DO UPDATE SET value=value+1',(sequence_key,))
+                        sequence=c.execute('SELECT value FROM runtime WHERE key=?',(sequence_key,)).fetchone()['value']
+                        plan=author_reaction(sequence,premium)
                         for story in stories:
-                            if story['id'] in ids and not story.get('has_reaction'):
-                                c.execute('INSERT OR IGNORE INTO reaction_tasks(account_id,user_id,story_id,job_id,status,expires,updated_at) VALUES(?,?,?,?,?,?,?)',
-                                          (account['user_id'],person['user_id'],story['id'],job['id'],'pending',story['expires'],now()))
+                            if plan and story['id'] in ids and not story.get('has_reaction'):
+                                c.execute('INSERT OR IGNORE INTO reaction_tasks(account_id,user_id,story_id,job_id,status,expires,updated_at,emoji,author_policy) VALUES(?,?,?,?,?,?,?,?,?)',
+                                          (account['user_id'],person['user_id'],story['id'],job['id'],'pending',story['expires'],now(),*plan))
                         pending=bool(c.execute("SELECT 1 FROM reaction_tasks WHERE job_id=? AND user_id=? AND status='pending'",
                                                (job['id'],person['user_id'])).fetchone())
                     count=len(ids)
@@ -494,7 +497,7 @@ class Worker:
                     else:
                         p['position']=position+1
                     c.execute('UPDATE jobs SET payload=?,checked=checked+?,viewed=viewed+?,viewed_users=viewed_users+1,message=?,updated_at=? WHERE id=?',
-                              (json.dumps(p),int(job['kind']!='masslook'),count,'Просмотры подтверждены Telegram. '+('Отправляем реакцию без Premium.' if pending else 'Продолжаем просмотр.'),now(),job['id']))
+                              (json.dumps(p),int(job['kind']!='masslook'),count,'Просмотры подтверждены Telegram. '+('Отправляем выбранную реакцию.' if pending else 'Продолжаем просмотр.'),now(),job['id']))
                 return 3 if pending else p['delay']
         p['position']=position+1
         skips=p.setdefault('skip_counts',{})
@@ -523,22 +526,26 @@ class Worker:
         if not self.db.running(job['id']):
             return 0
         key=(task['account_id'],task['user_id'],task['story_id'])
-        if premium is not False or task['expires']<=now():
-            message='История истекла.' if task['expires']<=now() else 'У автора Premium или статус Premium не подтверждён.'
+        eligible=premium is False or (premium is True and task['author_policy']=='alternating')
+        if not eligible or task['expires']<=now():
+            message='История истекла.' if task['expires']<=now() else 'Статус Premium не подтверждён или автор не выбран правилом чередования.'
             self.db.execute("UPDATE reaction_tasks SET status='skipped',message=?,updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",
                             (message,now(),*key))
             return 3
-        used=self.db.one("SELECT COUNT(*) n FROM reaction_tasks WHERE status IN ('done','sending','uncertain') AND updated_at>?",(now()-86400,))['n']
-        if used>=VIEW_LIMIT_24H:
-            oldest=self.db.one("SELECT MIN(updated_at) stamp FROM reaction_tasks WHERE status IN ('done','sending','uncertain') AND updated_at>?",(now()-86400,))['stamp']
-            self.db.update_job(job['id'],status='waiting',pause_reason='daily_limit',next_run=oldest+86401,
-                message='Достигнут лимит 200 реакций за 24 часа. Продолжим автоматически после ожидания.')
+        budget=self.db.reaction_budget(task['account_id'])
+        if not budget['remaining']:
+            self.db.update_job(job['id'],status='waiting',pause_reason='daily_limit',next_run=budget['next_available_at'],
+                message=f'Достигнут внутренний лимит аккаунта: {REACTION_LIMIT_24H} реакций за 24 часа. Продолжим автоматически после ожидания.')
             return 0
         self.db.execute("UPDATE reaction_tasks SET status='sending',updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",(now(),*key))
         try:
             if self.storage:
                 await self.storage.flush()
-            await self.gateway.react_story(person,task['story_id'])
+            self.ensure_snapshot(job)
+            if not self.db.running(job['id']):
+                self.db.execute("UPDATE reaction_tasks SET status='pending' WHERE account_id=? AND user_id=? AND story_id=?",key)
+                return 0
+            await self.gateway.react_story(person,task['story_id'],emoji=task['emoji'])
             self.ensure_snapshot(job)
         except FloodWaitError:
             self.db.execute("UPDATE reaction_tasks SET status='pending' WHERE account_id=? AND user_id=? AND story_id=?",key)
@@ -559,7 +566,7 @@ class Worker:
             raise
         with self.db.connect() as c:
             c.execute("UPDATE reaction_tasks SET status='done',message='',updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",(now(),*key))
-            c.execute('UPDATE jobs SET reacted=reacted+1,message=?,updated_at=? WHERE id=?',('Реакция 👍 отправлена.',now(),job['id']))
+            c.execute('UPDATE jobs SET reacted=reacted+1,message=?,updated_at=? WHERE id=?',(f'Реакция {task["emoji"]} отправлена.',now(),job['id']))
         logging.getLogger('uvicorn.error.story_cloud').info(
             'telegram_reaction_rpc_acknowledged slot=%s',getattr(self.db,'slot',1))
         return 3

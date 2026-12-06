@@ -5,6 +5,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from .policy import VIEW_LIMIT_24H, REACTION_LIMIT_24H, WINDOW_SECONDS
+
 
 def now():
     return int(time.time())
@@ -114,6 +116,7 @@ class DB:
                 'account_profile':{'about':"TEXT NOT NULL DEFAULT ''",'is_premium':'INTEGER',
                     'personal_channel_id':"TEXT NOT NULL DEFAULT ''",'personal_channel_title':"TEXT NOT NULL DEFAULT ''",
                     'personal_channel_username':"TEXT NOT NULL DEFAULT ''"},
+                'reaction_tasks':{'emoji':"TEXT NOT NULL DEFAULT '👍'",'author_policy':"TEXT NOT NULL DEFAULT 'nonpremium'"},
             }
             for table,fields in additions.items():
                 existing={row['name'] for row in c.execute('PRAGMA table_info('+table+')')}
@@ -223,12 +226,57 @@ class DB:
     def requeue(self, job_id, delay=0):
         self.execute("UPDATE jobs SET status='queued',next_run=?,updated_at=? WHERE id=? AND status='running'", (now()+delay,now(),job_id))
 
+    def view_budget(self, account_id=None):
+        if account_id is None:
+            account=self.account()
+            account_id=account['user_id'] if account else ''
+        stamp=now()
+        cutoff=stamp-WINDOW_SECONDS
+        # One story consumes one place even if an old checkpoint contains both
+        # an intent and its confirmation. Job counters use different units.
+        rows=self.all('''SELECT viewed_at stamp,1 confirmed FROM views
+            WHERE account_id=? AND viewed_at>?
+            UNION ALL SELECT a.created_at stamp,0 confirmed FROM view_attempts a
+            WHERE a.account_id=? AND a.created_at>?
+            AND NOT EXISTS(SELECT 1 FROM views v WHERE v.account_id=a.account_id
+                AND v.user_id=a.user_id AND v.story_id=a.story_id AND v.viewed_at>?)
+            ORDER BY stamp''',(account_id,cutoff,account_id,cutoff,cutoff))
+        used=len(rows)
+        confirmed=sum(row['confirmed'] for row in rows)
+        deadline=max(stamp+1,rows[used-VIEW_LIMIT_24H]['stamp']+WINDOW_SECONDS+1) if used>=VIEW_LIMIT_24H else 0
+        return {'scope':'account','window_seconds':WINDOW_SECONDS,'limit':VIEW_LIMIT_24H,
+                'confirmed':confirmed,'unconfirmed':used-confirmed,'used':used,
+                'remaining':max(0,VIEW_LIMIT_24H-used),'next_available_at':deadline}
+
+    def reaction_budget(self, account_id):
+        stamp=now()
+        rows=self.all("""SELECT updated_at stamp FROM reaction_tasks WHERE account_id=?
+            AND status IN ('done','sending','uncertain') AND updated_at>? ORDER BY updated_at""",
+            (account_id,stamp-WINDOW_SECONDS))
+        used=len(rows)
+        deadline=max(stamp+1,rows[used-REACTION_LIMIT_24H]['stamp']+WINDOW_SECONDS+1) if used>=REACTION_LIMIT_24H else 0
+        return {'limit':REACTION_LIMIT_24H,'used':used,'remaining':max(0,REACTION_LIMIT_24H-used),'next_available_at':deadline}
+
     def view_limit_deadline(self, account_id):
-        oldest=self.one('''SELECT MIN(stamp) stamp FROM (
-            SELECT viewed_at stamp FROM views WHERE account_id=? AND viewed_at>?
-            UNION ALL SELECT created_at stamp FROM view_attempts WHERE account_id=? AND created_at>?)''',
-            (account_id,now()-86400,account_id,now()-86400))['stamp']
-        return max(now()+1,(oldest or now())+86401)
+        return self.view_budget(account_id)['next_available_at'] or now()
+
+    def resume_daily_limits(self):
+        rows=self.all("SELECT * FROM jobs WHERE kind IN ('view','masslook') AND status IN ('waiting','paused') AND pause_reason='daily_limit'")
+        if not rows:return
+        account=self.account()
+        if not account:return
+        budgets={}
+        for row in rows:
+            kind='reactions' if json.loads(row['payload']).get('phase')=='reactions' else 'views'
+            if kind not in budgets:
+                budgets[kind]=self.reaction_budget(account['user_id']) if kind=='reactions' else self.view_budget(account['user_id'])
+            budget=budgets[kind]
+            if not budget['remaining']:continue
+            # Reprice existing 200/day waits after an upgrade. Conditional writes
+            # preserve a concurrent manual pause; claim() still enforces FloodWait.
+            self.execute("""UPDATE jobs SET status='queued',pause_reason='',next_run=?,message=?,updated_at=?
+                WHERE id=? AND status=? AND pause_reason='daily_limit' AND next_run=?""",
+                (now(),'В суточном лимите аккаунта есть место. Продолжаем автоматически.',now(),row['id'],row['status'],row['next_run']))
 
     def resume_automatic(self):
         """Called only after the worker has a ready, successfully flushed store.
@@ -240,6 +288,7 @@ class DB:
                       'Telegram не подтвердил просмотр. Счётчик не увеличен.'}
         old_unknown={'Ответ на просмотр не получен. Счётчик не увеличен; повтор исключён до проверки.',
                      'Результат реакции не подтверждён. При продолжении она будет пропущена.'}
+        self.resume_daily_limits()
         for row in self.all("SELECT * FROM jobs WHERE status='paused' AND kind IN ('view','masslook')"):
             payload=json.loads(row['payload'])
             message=row['message']

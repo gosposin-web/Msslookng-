@@ -49,7 +49,7 @@ class FakeGateway:
     async def premium_for_person(self,person):
         return self.premium
 
-    async def react_story(self,person,story_id):
+    async def react_story(self,person,story_id,emoji='👍'):
         self.reactions.append((person['user_id'],story_id))
         if self.fail:
             raise self.fail

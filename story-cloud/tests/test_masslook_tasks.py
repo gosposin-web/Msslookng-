@@ -137,7 +137,7 @@ async def test_daily_limit_automatically_waits_for_a_real_capacity_deadline(setu
     account(db,config);source(db);login(client)
     stamp=now()-1000
     with db.connect() as c:
-        c.executemany('INSERT INTO views VALUES(?,?,?,?)',[('90000','old_author',i,stamp) for i in range(200)])
+        c.executemany('INSERT INTO views VALUES(?,?,?,?)',[('90000','old_author',i,stamp) for i in range(777)])
     jid=client.post('/api/sources/source/masslook',json={'delay':5}).json()['id']
     for _ in range(3):
         await tick(db,worker)
