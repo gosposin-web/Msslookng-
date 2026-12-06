@@ -494,7 +494,12 @@ class Worker:
                         sequence_key='reaction_author_sequence:'+account['user_id']
                         c.execute('INSERT INTO runtime VALUES(?,1) ON CONFLICT(key) DO UPDATE SET value=value+1',(sequence_key,))
                         sequence=c.execute('SELECT value FROM runtime WHERE key=?',(sequence_key,)).fetchone()['value']
-                        plan=author_reaction(sequence,premium)
+                        premium_sequence=0
+                        if premium is True:
+                            premium_key='reaction_premium_sequence:'+account['user_id']
+                            c.execute('INSERT INTO runtime VALUES(?,1) ON CONFLICT(key) DO UPDATE SET value=value+1',(premium_key,))
+                            premium_sequence=c.execute('SELECT value FROM runtime WHERE key=?',(premium_key,)).fetchone()['value']
+                        plan=author_reaction(sequence,premium,premium_sequence)
                         for story in stories:
                             if plan and story['id'] in ids and not story.get('has_reaction'):
                                 c.execute('INSERT OR IGNORE INTO reaction_tasks(account_id,user_id,story_id,job_id,status,expires,updated_at,emoji,author_policy) VALUES(?,?,?,?,?,?,?,?,?)',
@@ -543,7 +548,8 @@ class Worker:
         if not self.db.running(job['id']):
             return 0
         key=(task['account_id'],task['user_id'],task['story_id'])
-        eligible=premium is False or (premium is True and task['author_policy']=='alternating')
+        # Preserve decisions already queued by v2; new v3 plans use a distinct tag.
+        eligible=premium is False or (premium is True and task['author_policy'] in ('alternating','premium_third'))
         if not eligible or task['expires']<=now():
             message='История истекла.' if task['expires']<=now() else 'Статус Premium не подтверждён или автор не выбран правилом чередования.'
             self.db.execute("UPDATE reaction_tasks SET status='skipped',message=?,updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",

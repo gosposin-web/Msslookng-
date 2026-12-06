@@ -29,7 +29,7 @@ def test_screenshot_totals_explain_account_budget_and_expose_remaining(setup,con
     db.execute('INSERT INTO view_attempts VALUES(?,?,?,?)',('90000','confirmed',0,now()))
     state=client.get('/api/state').json()
     assert state['stats']['views_24h']==confirmed
-    assert state['view_limit_24h']==777 and state['reaction_policy_version']==2
+    assert state['view_limit_24h']==777 and state['reaction_policy_version']==3
     budget=state['view_budget']
     assert budget['confirmed']==confirmed and budget['unconfirmed']==uncertain
     assert budget['used']==200 and budget['remaining']==577
@@ -110,7 +110,7 @@ def test_rolling_deadline_expires_enough_places_and_ignores_old_history(setup,mo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('premium',[True,False])
-async def test_even_authors_rotate_and_nonpremium_odd_authors_always_react(setup,premium):
+async def test_every_third_premium_reacts_and_all_nonpremium_authors_keep_their_reactions(setup,premium):
     _,db,gateway,worker,config=setup;account(db,config)
     ids=[str(11000+i) for i in range(1,9)]
     for uid in ids:target(db,gateway,int(uid))
@@ -124,17 +124,22 @@ async def test_even_authors_rotate_and_nonpremium_odd_authors_always_react(setup
     for _ in range(40):await tick(db,worker)
     expected=[]
     for i,uid in enumerate(ids,1):
-        if i%2==0:expected.append((uid,ALTERNATING_REACTIONS[i//2-1]))
-        elif not premium:expected.append((uid,'👍'))
+        if premium:
+            if i%3==0:expected.append((uid,ALTERNATING_REACTIONS[i//3-1]))
+        else:
+            expected.append((uid,ALTERNATING_REACTIONS[i//2-1] if i%2==0 else '👍'))
     assert sent==expected
     assert all(db.job(j)['status']=='done' and db.job(j)['viewed']==1 for j in jobs)
     assert db.one("SELECT value FROM runtime WHERE key='reaction_author_sequence:90000'")['value']==8
+    counter=db.one("SELECT value FROM runtime WHERE key='reaction_premium_sequence:90000'")
+    assert (counter['value'] if counter else 0)==(8 if premium else 0)
 
 
 @pytest.mark.asyncio
 async def test_persisted_emoji_and_sequence_survive_restart_and_floodwait(setup,monkeypatch):
     _,db,gateway,worker,config=setup;account(db,config);target(db,gateway)
     db.execute('INSERT INTO runtime VALUES(?,1)',('reaction_author_sequence:90000',))
+    db.execute('INSERT INTO runtime VALUES(?,2)',('reaction_premium_sequence:90000',))
     async def status(person):return True
     sent=[]
     async def react(person,story_id,emoji='👍'):
@@ -146,7 +151,9 @@ async def test_persisted_emoji_and_sequence_survive_restart_and_floodwait(setup,
         restore_generation=0
         async def flush(self):
             task=db.one("SELECT * FROM reaction_tasks WHERE status='sending'")
-            if task:assert task['emoji']=='❤️' and task['author_policy']=='alternating'
+            if task:
+                assert task['emoji']=='❤️' and task['author_policy']=='premium_third'
+                assert db.one("SELECT value FROM runtime WHERE key='reaction_premium_sequence:90000'")['value']==3
     worker.storage=Storage()
     jid=db.create_job('view',{'user_ids':['11111'],'position':0,'delay':5,'auto_react':True})
     await tick(db,worker);await tick(db,worker)
@@ -157,6 +164,7 @@ async def test_persisted_emoji_and_sequence_survive_restart_and_floodwait(setup,
     for _ in range(5):await tick(restored,worker)
     assert sent==['❤️','❤️'] and restored.job(jid)['reacted']==1
     assert restored.one("SELECT value FROM runtime WHERE key='reaction_author_sequence:90000'")['value']==2
+    assert restored.one("SELECT value FROM runtime WHERE key='reaction_premium_sequence:90000'")['value']==3
 
 
 def test_old_reaction_intent_migrates_with_its_original_nonpremium_rule(tmp_path):
@@ -181,3 +189,94 @@ async def test_gateway_sends_selected_ordinary_emoji_without_paid_fields(setup,e
     await gateway.react_story(fake.person(11111),7,emoji=emoji)
     assert requests[0].reaction.emoticon==emoji and not requests[0].add_to_recent
     assert bytes(requests[0])
+
+
+@pytest.mark.asyncio
+async def test_mixed_audience_uses_only_confirmed_premium_visits_for_the_third_rule(setup):
+    _,db,gateway,worker,config=setup;account(db,config)
+    statuses=[True,False,None,True,False,True,False,True,None,False,True,True]
+    ids=[str(12000+i) for i in range(len(statuses))]
+    premium_by_id=dict(zip(ids,statuses));sent=[]
+    for uid in ids:target(db,gateway,int(uid))
+    async def stories(person):return [{'id':s,'expires':now()+3600} for s in (7,8)]
+    async def status(person):return premium_by_id[person['user_id']]
+    async def react(person,story_id,emoji='👍'):sent.append((person['user_id'],story_id,emoji))
+    gateway.stories=stories;gateway.premium_for_person=status;gateway.react_story=react
+    for uid in ids:db.create_job('view',{'user_ids':[uid],'position':0,'delay':5,'auto_react':True})
+    for _ in range(100):await tick(db,worker)
+    premium_ids=[uid for uid in ids if premium_by_id[uid] is True]
+    selected={uid for uid,_,_ in sent if premium_by_id[uid] is True}
+    assert selected=={premium_ids[2],premium_ids[5]}
+    assert {uid for uid,_,_ in sent if premium_by_id[uid] is False}=={uid for uid in ids if premium_by_id[uid] is False}
+    assert not any(premium_by_id[uid] is None for uid,_,_ in sent)
+    # Two stories from one author still consume a single Premium visit position.
+    assert db.one("SELECT value FROM runtime WHERE key='reaction_premium_sequence:90000'")['value']==6
+    assert [(uid,emoji) for uid,story,emoji in sent if premium_by_id[uid] is True and story==7]==[
+        (premium_ids[2],'❤️'),(premium_ids[5],'🔥')]
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_views_do_not_advance_the_premium_counter(setup):
+    _,db,gateway,worker,config=setup;account(db,config)
+    ids=['13111','13222','13333','13444'];sent=[]
+    for uid in ids:target(db,gateway,int(uid))
+    async def stories(person):return [{'id':7,'expires':now()+3600}]
+    async def status(person):return True
+    async def view(person,story_ids):return person['user_id']!=ids[0]
+    async def react(person,story_id,emoji='👍'):sent.append(person['user_id'])
+    gateway.stories=stories;gateway.premium_for_person=status;gateway.register_views=view;gateway.react_story=react
+    for uid in ids:db.create_job('view',{'user_ids':[uid],'position':0,'delay':5,'auto_react':True})
+    for _ in range(30):await tick(db,worker)
+    assert sent==[ids[3]]
+    assert db.one("SELECT value FROM runtime WHERE key='reaction_premium_sequence:90000'")['value']==3
+
+
+@pytest.mark.asyncio
+async def test_nonpremium_becoming_premium_after_view_is_not_mistaken_for_a_selected_premium_author(setup):
+    _,db,gateway,worker,config=setup;account(db,config);target(db,gateway)
+    db.execute('INSERT INTO runtime VALUES(?,1)',('reaction_author_sequence:90000',))
+    values=iter([False,True])
+    async def status(person):return next(values)
+    gateway.premium_for_person=status
+    jid=db.create_job('view',{'user_ids':['11111'],'position':0,'delay':5,'auto_react':True})
+    for _ in range(5):await tick(db,worker)
+    task=db.one('SELECT * FROM reaction_tasks')
+    assert task['author_policy']=='nonpremium' and task['status']=='skipped'
+    assert not gateway.reactions and db.job(jid)['viewed']==1
+
+
+@pytest.mark.asyncio
+async def test_legacy_alternating_intent_keeps_its_saved_choice_without_advancing_new_counter(setup):
+    _,db,gateway,worker,config=setup;account(db,config);target(db,gateway)
+    jid=db.create_job('view',{'user_ids':['11111'],'position':0,'delay':5,'auto_react':True,
+                              'phase':'reactions','reaction_user':'11111'})
+    db.execute('INSERT INTO reaction_tasks(account_id,user_id,story_id,job_id,status,expires,updated_at,emoji,author_policy) VALUES(?,?,?,?,?,?,?,?,?)',
+               ('90000','11111',7,jid,'pending',now()+3600,now(),'🔥','alternating'))
+    async def status(person):return True
+    gateway.premium_for_person=status
+    for _ in range(4):await tick(db,worker)
+    assert db.job(jid)['reacted']==1 and db.one('SELECT emoji FROM reaction_tasks')['emoji']=='🔥'
+    assert not db.one("SELECT value FROM runtime WHERE key='reaction_premium_sequence:90000'")
+
+
+@pytest.mark.asyncio
+async def test_premium_counter_is_independent_for_each_account(setup):
+    from app.accounts import AccountDB
+    from app.worker import Worker
+    from test_app import FakeGateway
+    _,first,gw1,worker1,config=setup;account(first,config)
+    second=AccountDB(first.path,2);account(second,config)
+    gw2=FakeGateway(second,config.cipher());worker2=Worker(second,gw2)
+    sent=[[],[]]
+    for db,gw,worker,index,count in [(first,gw1,worker1,0,3),(second,gw2,worker2,1,1)]:
+        async def stories(person):return [{'id':7,'expires':now()+3600}]
+        async def status(person):return True
+        async def react(person,story_id,emoji='👍',index=index):sent[index].append(person['user_id'])
+        gw.stories=stories;gw.premium_for_person=status;gw.react_story=react
+        for n in range(count):
+            uid=str(14000+n);target(db,gw,int(uid))
+            db.create_job('view',{'user_ids':[uid],'position':0,'delay':5,'auto_react':True})
+        for _ in range(18):await tick(db,worker)
+    assert sent==[['14002'],[]]
+    assert first.one("SELECT value FROM runtime WHERE key='reaction_premium_sequence:90000'")['value']==3
+    assert second.one("SELECT value FROM runtime WHERE key='reaction_premium_sequence:90000'")['value']==1

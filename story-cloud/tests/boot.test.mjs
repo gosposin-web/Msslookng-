@@ -748,6 +748,14 @@ test('Quota card explains account-wide unknown stories separately from a task to
  assert.match(html,/Осталось: <b>577/);assert.match(html,/Карточки ниже показывают результаты отдельных заданий/);
 });
 
+test('Policy v3 describes every third Premium author and always reacting to non-Premium authors',async()=>{
+ const h=await harness((p,_,o)=>p==='/api/state'?json({...taskState(1),reaction_policy_version:3}):taskNormal(p,o));
+ const html=h.elements['#app'].innerHTML;
+ assert.match(html,/Без Premium — реакция всегда/);assert.match(html,/33%/);
+ assert.match(html,/каждому третьему Premium-автору/);assert.match(html,/Счётчик Premium отдельный для каждого аккаунта/);
+ assert.doesNotMatch(html,/Каждому второму/);
+});
+
 test('A quota from the previous account disappears while another account is loading',async()=>{
  let resolve;const pending=new Promise(r=>resolve=r);
  const h=await harness((p,_,o)=>{
