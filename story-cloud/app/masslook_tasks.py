@@ -113,6 +113,9 @@ def task_chats(db, task_id, offset=0, limit=50):
 
 
 def control_task(db, task_id, action):
+    if action=='resume':
+        from .account_safety import public_state
+        if public_state(db)['blocked']:raise SourceStoreError('Сначала проверьте восстановление аккаунта в разделе «Разморозка».',409)
     if action not in ('pause', 'resume', 'cancel'):
         raise SourceStoreError('Выберите паузу, продолжение или остановку задания.')
     with db.connect() as c:

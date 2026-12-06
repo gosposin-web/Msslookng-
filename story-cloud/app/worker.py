@@ -13,6 +13,8 @@ from .account_access import account_error
 from .channel_posts import process_posts
 from .diagnostics import view_diagnostic
 from .policy import VIEW_LIMIT_24H, REACTION_LIMIT_24H, author_reaction
+from .account_safety import (state as safety_state, protect, BLOCK_CODES, require_active,
+                             check_recovery, effect_failed, effect_succeeded)
 
 ACTIVE = ('queued','running','waiting','paused')
 TERMINAL = ('done','failed','cancelled')
@@ -44,6 +46,8 @@ class Worker:
                     self.log_recovery_state()
                     recovered_generation=generation
                     needs_recovery=False
+                if safety_state(self.db)['watch_until']>now():
+                    await check_recovery(self.db,self.gateway,self.storage,automatic=True)
                 self.db.resume_automatic()
                 job_id = self.db.claim()
                 if not job_id:
@@ -97,6 +101,7 @@ class Worker:
             if self.storage:
                 await self.storage.flush()
             async with self.gateway.lock:
+                require_active(self.db)
                 if not self.db.running(job_id):
                     return
                 if self.storage:
@@ -156,11 +161,13 @@ class Worker:
             if error.retry_after:
                 self.wait_for_telegram(job_id,error.retry_after)
                 return
-            fatal={'SESSION_REVOKED','SESSION_EXPIRED','SESSION_INVALID','SESSION_DUPLICATED','ACCOUNT_BANNED','ACCOUNT_DELETED','ACCOUNT_FROZEN'}
-            if error.code in fatal:
-                message=str(error)+' Все задания приостановлены. Проверьте аккаунт во вкладке «Аккаунт».'
-                self.db.execute("UPDATE jobs SET status='paused',pause_reason='account',message=?,updated_at=? WHERE status IN ('queued','running','waiting')",(message,now()))
-                self.db.event(message,job_id,'error')
+            if error.code in BLOCK_CODES:
+                protect(self.db,error)
+                self.db.event(str(error)+' Автоматические действия остановлены.',job_id,'error')
+                logging.getLogger('uvicorn.error.story_cloud').warning('account_actions_blocked slot=%s code=%s',getattr(self.db,'slot',1),error.code)
+                if error.code=='ACCOUNT_FROZEN' and not getattr(error,'cached_restriction',False) and not error.appeal_url and hasattr(self.gateway,'check_account_state'):
+                    await check_recovery(self.db,self.gateway,self.storage)
+                if self.storage:await self.storage.flush()
                 await self.gateway.close()
                 return
             if self.db.running(job_id):
@@ -405,7 +412,7 @@ class Worker:
             self.ensure_snapshot(job)
             if not self.db.running(job['id']):
                 return 0
-            premium=await self.gateway.premium_for_person(person) if p.get('auto_react',False) else None
+            premium=await self.gateway.premium_for_person(person) if p.get('auto_react',False) and safety_state(self.db)['reactions_enabled'] else None
             self.ensure_snapshot(job)
             if not self.db.running(job['id']):
                 return 0
@@ -434,6 +441,7 @@ class Worker:
                         c.execute('UPDATE jobs SET payload=? WHERE id=?',(json.dumps(p),job['id']))
                     return 0
                 try:
+                    require_active(self.db)
                     accepted=await self.gateway.register_views(person,ids)
                     if accepted is not True:raise ViewNotConfirmedError('Telegram не подтвердил просмотр. Счётчик не увеличен.')
                     self.ensure_snapshot(job)
@@ -457,6 +465,7 @@ class Worker:
                         # A later task must not silently resend the same effect.
                         c.execute("UPDATE jobs SET status=CASE WHEN status='running' THEN 'waiting' ELSE status END,payload=?,unconfirmed=unconfirmed+1,next_run=MAX(next_run,?),message=CASE WHEN status='running' THEN ? ELSE message END,updated_at=? WHERE id=?",
                             (json.dumps(p),now()+p.get('delay',5),str(exc)+' Попытка пропущена; очередь продолжится автоматически.',now(),job['id']))
+                    effect_failed(self.db,exc)
                     return 0
                 except BaseException as exc:
                     if isinstance(exc,SnapshotError):raise
@@ -469,6 +478,7 @@ class Worker:
                         p['uncertain']['counted']=True
                         self.db.update_job(job['id'],status='waiting',payload=p,next_run=now()+p.get('delay',5),
                             unconfirmed=job.get('unconfirmed',0)+1,message=f'Просмотр не подтверждён: {diagnostic["code"]} ({diagnostic["exception_type"]}). Попытка будет пропущена без повтора.')
+                    if isinstance(exc,Exception):effect_failed(self.db,exc)
                     raise
                 with self.db.connect() as c:
                     p['last_view_ok_at']=now()
@@ -478,7 +488,7 @@ class Worker:
                         c.execute('DELETE FROM view_attempts WHERE account_id=? AND user_id=? AND story_id=?',
                                   (account['user_id'],person['user_id'],story_id))
                     current=c.execute('SELECT status FROM jobs WHERE id=?',(job['id'],)).fetchone()
-                    if p.get('auto_react',False) and current and current['status'] in ('running','paused'):
+                    if p.get('auto_react',False) and safety_state(self.db)['reactions_enabled'] and current and current['status'] in ('running','paused'):
                         sequence_key='reaction_author_sequence:'+account['user_id']
                         c.execute('INSERT INTO runtime VALUES(?,1) ON CONFLICT(key) DO UPDATE SET value=value+1',(sequence_key,))
                         sequence=c.execute('SELECT value FROM runtime WHERE key=?',(sequence_key,)).fetchone()['value']
@@ -498,6 +508,7 @@ class Worker:
                         p['position']=position+1
                     c.execute('UPDATE jobs SET payload=?,checked=checked+?,viewed=viewed+?,viewed_users=viewed_users+1,message=?,updated_at=? WHERE id=?',
                               (json.dumps(p),int(job['kind']!='masslook'),count,'Просмотры подтверждены Telegram. '+('Отправляем выбранную реакцию.' if pending else 'Продолжаем просмотр.'),now(),job['id']))
+                effect_succeeded(self.db)
                 return 3 if pending else p['delay']
         p['position']=position+1
         skips=p.setdefault('skip_counts',{})
@@ -521,6 +532,10 @@ class Worker:
             self.db.update_job(job['id'],payload=p,message='Переходим к следующему пользователю.')
             return p['delay']
         person=self.db.one('SELECT * FROM people WHERE user_id=?',(task['user_id'],))
+        if not safety_state(self.db)['reactions_enabled']:
+            self.db.execute("UPDATE reaction_tasks SET status='skipped',message='Автореакции отключены владельцем.',updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",
+                (now(),task['account_id'],task['user_id'],task['story_id']))
+            return 0
         premium=await self.gateway.premium_for_person(person) if person else None
         self.ensure_snapshot(job)
         if not self.db.running(job['id']):
@@ -542,7 +557,8 @@ class Worker:
             if self.storage:
                 await self.storage.flush()
             self.ensure_snapshot(job)
-            if not self.db.running(job['id']):
+            require_active(self.db)
+            if not self.db.running(job['id']) or not safety_state(self.db)['reactions_enabled']:
                 self.db.execute("UPDATE reaction_tasks SET status='pending' WHERE account_id=? AND user_id=? AND story_id=?",key)
                 return 0
             await self.gateway.react_story(person,task['story_id'],emoji=task['emoji'])
@@ -563,10 +579,12 @@ class Worker:
                 if self.db.running(job['id']):
                     self.db.update_job(job['id'],status='waiting',payload=p,next_run=now()+p.get('delay',5),
                         message='Результат реакции не подтверждён. Пропустим её автоматически без повторной отправки.')
+            if isinstance(exc,Exception):effect_failed(self.db,exc,kind='reaction')
             raise
         with self.db.connect() as c:
             c.execute("UPDATE reaction_tasks SET status='done',message='',updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",(now(),*key))
             c.execute('UPDATE jobs SET reacted=reacted+1,message=?,updated_at=? WHERE id=?',(f'Реакция {task["emoji"]} отправлена.',now(),job['id']))
         logging.getLogger('uvicorn.error.story_cloud').info(
             'telegram_reaction_rpc_acknowledged slot=%s',getattr(self.db,'slot',1))
+        effect_succeeded(self.db,kind='reaction')
         return 3

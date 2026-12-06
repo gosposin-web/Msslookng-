@@ -73,6 +73,12 @@ class DB:
                 CREATE TABLE IF NOT EXISTS login_failures (
                     ip TEXT NOT NULL, created_at INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS runtime (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS account_safety (
+                    account_id TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'active',code TEXT NOT NULL DEFAULT '',
+                    message TEXT NOT NULL DEFAULT '',appeal_url TEXT NOT NULL DEFAULT '',delete_at INTEGER NOT NULL DEFAULT 0,
+                    checked_at INTEGER NOT NULL DEFAULT 0,next_check INTEGER NOT NULL DEFAULT 0,watch_until INTEGER NOT NULL DEFAULT 0,
+                    reactions_enabled INTEGER NOT NULL DEFAULT 0,failures INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 0,
+                    view_failures INTEGER NOT NULL DEFAULT 0,reaction_failures INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS source_imports (
                     id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS source_import_jobs (
@@ -117,6 +123,7 @@ class DB:
                     'personal_channel_id':"TEXT NOT NULL DEFAULT ''",'personal_channel_title':"TEXT NOT NULL DEFAULT ''",
                     'personal_channel_username':"TEXT NOT NULL DEFAULT ''"},
                 'reaction_tasks':{'emoji':"TEXT NOT NULL DEFAULT '👍'",'author_policy':"TEXT NOT NULL DEFAULT 'nonpremium'"},
+                'account_safety':{'view_failures':'INTEGER NOT NULL DEFAULT 0','reaction_failures':'INTEGER NOT NULL DEFAULT 0'},
             }
             for table,fields in additions.items():
                 existing={row['name'] for row in c.execute('PRAGMA table_info('+table+')')}
@@ -208,6 +215,7 @@ class DB:
     def claim(self):
         with self.connect() as c:
             c.execute('BEGIN IMMEDIATE')
+            if c.execute("SELECT 1 FROM account_safety s JOIN account a ON a.user_id=s.account_id WHERE s.status<>'active'").fetchone():return None
             wait = c.execute("SELECT value FROM runtime WHERE key='telegram_wait_until'").fetchone()
             if wait and wait['value']>now():
                 return None
@@ -325,6 +333,9 @@ class DB:
             (deadline,message,now(),row['id'],row['message']))
 
     def recover(self):
+        self.execute("""INSERT OR IGNORE INTO account_safety(account_id,status,code,message)
+            SELECT user_id,'restricted','ACCOUNT_CHECK_REQUIRED','Ранее аккаунт был остановлен. Проверьте восстановление в разделе «Разморозка».'
+            FROM account WHERE EXISTS(SELECT 1 FROM jobs WHERE status='paused' AND pause_reason='account')""")
         self.adopt_source_imports()
         # Discovery/checking has no Telegram side effect. Preserve deliberate
         # user pauses, but resume safe read steps interrupted by a server restart.

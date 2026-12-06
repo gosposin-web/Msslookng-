@@ -46,7 +46,7 @@ def frozen_error(config=None):
     if not valid_appeal:
         appeal = ''
     deadline = config.get('freeze_until_date', 0)
-    if not isinstance(deadline, (int, float)) or not 0 < deadline < 32503680000:
+    if type(deadline) not in (int, float) or not 0 < deadline < 32503680000:
         deadline = 0
     return AccountAccessError('ACCOUNT_FROZEN',
         'Аккаунт заморожен Telegram и работает только в режиме чтения.',
@@ -77,7 +77,7 @@ async def inspect_account(client):
     try:
         config = json_value(response.config)
         since = config.get('freeze_since_date', 0)
-        if not isinstance(since, (int, float)):
+        if type(since) not in (int, float) or not 0 <= since < 32503680000:
             raise ValueError('Invalid freeze status')
     except (AttributeError, TypeError, ValueError):
         raise AccountAccessError('ACCOUNT_CHECK_FAILED', 'Не удалось проверить состояние аккаунта.',
@@ -99,6 +99,8 @@ def account_error(exc):
         'AuthKeyDuplicatedError':('SESSION_DUPLICATED','Telegram аннулировал ключ, использованный одновременно из разных мест.','Завершите работу других программ с этим tdata, войдите заново в Desktop и создайте новый архив.'),
         'UserDeactivatedBanError':('ACCOUNT_BANNED','Аккаунт заблокирован Telegram.','Проверьте сообщение о блокировке при входе в официальный Telegram. Приложение не может снять ограничение.'),
         'PhoneNumberBannedError':('ACCOUNT_BANNED','Номер аккаунта заблокирован Telegram.','Проверьте статус номера в официальном приложении Telegram.'),
+        'PeerFloodError':('SPAM_RESTRICTED','Telegram ограничил действия аккаунта как подозрительные.','Автоматическая отправка остановлена. Проверьте ограничения в официальном Telegram и @SpamBot.'),
+        'UserRestrictedError':('SPAM_RESTRICTED','Telegram ограничил действия этого аккаунта.','Проверьте ограничения в официальном Telegram.'),
         'UserDeactivatedError':('ACCOUNT_DELETED','Аккаунт удалён или деактивирован.','Этот архив не позволяет подключить действующий аккаунт. Проверьте вход в Telegram.'),
         'SessionPasswordNeededError':('TWO_FACTOR_REQUIRED','Для входа требуется пароль двухэтапной проверки.','Введите облачный пароль Telegram в разделе «Пароли, если они установлены». Это не код из SMS.'),
         'NoPasswordProvided':('TWO_FACTOR_REQUIRED','Не указан пароль двухэтапной проверки.','Введите облачный пароль Telegram.'),

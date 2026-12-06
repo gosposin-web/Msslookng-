@@ -32,6 +32,8 @@ from .channel_posts import MAX_CHANNEL_POSTS
 from .telegram import TelegramError, TelegramGateway, normalize_chat, api_credentials
 from .worker import VIEW_LIMIT_24H, Worker
 from .policy import REACTION_LIMIT_24H, REACTION_POLICY_VERSION
+from .account_safety import (public_state as public_safety, protect, require_active,
+                             check_recovery, set_watch, set_reactions, resume_recovered)
 from .snapshot import SnapshotStore, SnapshotError
 from .account_access import AccountAccessError, account_error
 from .avatar import MAX_PHOTO_UPLOAD, prepare_avatar
@@ -127,6 +129,10 @@ class PersonInput(BaseModel):
 
 class ControlInput(BaseModel):
     action: str
+
+
+class SwitchInput(BaseModel):
+    enabled: bool
 
 
 class ProxyAssignmentInput(BaseModel):
@@ -394,6 +400,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 'masslook_tasks':list_tasks(db),
                 'stats':{'people':counts['people'],'active':counts['active'],'views_24h':budget['confirmed']},
                 'view_budget':budget,'reaction_limit_24h':REACTION_LIMIT_24H,'reaction_policy_version':REACTION_POLICY_VERSION,
+                'safety_version':1,'account_safety':public_safety(db),
                 'view_limit_24h':VIEW_LIMIT_24H,'cooldown_until':cooldown['value'] if cooldown else 0,
                 'telegram_api_configured':bool(config.telegram_api_id and config.telegram_api_hash) or config.public_api_defaults,
                 'telegram_api_mode':'custom' if config.telegram_api_id and config.telegram_api_hash else 'public' if config.public_api_defaults else 'required',
@@ -499,6 +506,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
 
     def error_response(exc, *, import_stage=''):
         error = account_error(exc)
+        if db.account():protect(db,error)
         payload = error.payload()
         if import_stage:
             payload.update(import_diagnostic(exc,error.code,import_stage))
@@ -536,6 +544,40 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
     @app.get('/api/account/profile')
     async def profile(login=Depends(authenticated)):
         return await profile_action(gateway.read_profile)
+
+    @app.post('/api/account/recovery/check')
+    async def recovery_check(login=Depends(authenticated)):
+        try:return {'ok':True,'safety':await check_recovery(db,gateway,storage)}
+        except SnapshotError as exc:raise HTTPException(503,str(exc)) from None
+        except Exception as exc:return error_response(exc)
+
+    @app.post('/api/account/recovery/watch')
+    async def recovery_watch(body: SwitchInput,login=Depends(authenticated)):
+        try:
+            result=set_watch(db,body.enabled)
+            if storage:await storage.flush()
+            return {'ok':True,'safety':result}
+        except SnapshotError as exc:raise HTTPException(503,str(exc)) from None
+        except Exception as exc:return error_response(exc)
+
+    @app.post('/api/account/recovery/resume')
+    async def recovery_resume(login=Depends(authenticated)):
+        try:
+            if storage:await storage.flush()
+            result=resume_recovered(db)
+            if storage:await storage.flush()
+            return {'ok':True,'safety':result}
+        except SnapshotError as exc:raise HTTPException(503,str(exc)) from None
+        except Exception as exc:return error_response(exc)
+
+    @app.post('/api/account/safety/reactions')
+    async def safety_reactions(body: SwitchInput,login=Depends(authenticated)):
+        try:
+            result=set_reactions(db,body.enabled)
+            if storage:await storage.flush()
+            return {'ok':True,'safety':result}
+        except SnapshotError as exc:raise HTTPException(503,str(exc)) from None
+        except Exception as exc:return error_response(exc)
 
     @app.post('/api/account/profile/name')
     async def profile_name(body: NameInput,login=Depends(authenticated)):
@@ -634,6 +676,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 c.execute('DELETE FROM source_imports')
                 c.execute('DELETE FROM people_imports')
                 c.execute('DELETE FROM reaction_tasks')
+                c.execute('DELETE FROM account_safety')
                 c.execute('DELETE FROM channel_requests')
                 c.execute('DELETE FROM channels')
                 c.execute('DELETE FROM jobs WHERE id IN (SELECT job_id FROM masslook_task_jobs)')
@@ -849,6 +892,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
             elif action=='cancel' and job['status'] in ('queued','running','waiting','paused','failed'):
                 c.execute("UPDATE jobs SET status='cancelled',pause_reason='manual',message='Остановлено пользователем.',updated_at=? WHERE id=?",(now(),job_id))
             elif action=='resume' and job['status'] in ('paused','failed'):
+                if public_safety(db)['blocked']:raise HTTPException(409,'Сначала проверьте восстановление аккаунта в разделе «Разморозка».')
                 if not c.execute('SELECT id FROM account WHERE id=1').fetchone():
                     raise HTTPException(409,'Сначала подключите аккаунт.')
                 if job['kind'] in ('scan','masslook') and c.execute("SELECT id FROM jobs WHERE source_id=? AND id<>? AND kind IN ('scan','masslook') AND status IN ('queued','running','waiting','paused')",(job['source_id'],job_id)).fetchone():

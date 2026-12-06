@@ -157,10 +157,14 @@ class TelegramGateway:
             with suppress(Exception):
                 await asyncio.wait_for(client.disconnect(),timeout=5)
 
-    async def client_for_account(self):
+    async def client_for_account(self, *, for_recovery=False):
+        if not for_recovery:
+            from .account_safety import require_active
+            require_active(self.db)
         settings=getattr(self,'proxy_provider',lambda:None)()
         signature=settings['signature'] if settings else None
         if self.client and self.client.is_connected() and self.client_proxy==signature:
+            self.install_safety_hook(self.client)
             return self.client
         account = self.db.account()
         if not account:
@@ -171,14 +175,44 @@ class TelegramGateway:
         self.client = create_cloud_client(
             StringSession(d['session']), d['api_id'], d['api_hash'],
             receive_updates=False,proxy=proxy)
+        self.install_safety_hook(self.client)
         try:
             await self.connect_transport(self.client,bool(proxy))
-            await inspect_account(self.client)
+            if not for_recovery:await inspect_account(self.client)
         except BaseException:
             await self.close()
             raise
         self.client_proxy=signature
         return self.client
+
+    async def check_account_state(self):
+        # Only self/config reads: no messages, appeals, reactions or story views.
+        self._checking_recovery=True
+        try:
+            client=await self.client_for_account(for_recovery=True)
+            await inspect_account(client)
+        finally:self._checking_recovery=False
+
+    def install_safety_hook(self,client):
+        """Observe restrictions even when a higher-level helper catches the RPC error."""
+        original=getattr(client,'_call',None)
+        if not callable(original) or getattr(client,'_story_safety_hook',False):return
+        from .account_safety import protect, require_active
+        from .account_access import account_error
+        async def guarded(sender,request,*args,**kwargs):
+            config=isinstance(request,functions.help.GetAppConfigRequest)
+            self_read=(isinstance(request,functions.users.GetUsersRequest) and len(request.id)==1
+                       and isinstance(request.id[0],types.InputUserSelf))
+            recovery=getattr(self,'_checking_recovery',False)
+            if recovery:
+                if not (config or self_read):raise AccountAccessError('ACCOUNT_CHECK_FAILED','Проверка восстановления допускает только чтение своего статуса.')
+            elif not config:require_active(self.db)
+            try:return await original(sender,request,*args,**kwargs)
+            except Exception as exc:
+                if not recovery:protect(self.db,account_error(exc))
+                raise
+        client._call=guarded
+        client._story_safety_hook=True
 
     async def proxy_parameters(self,settings):
         from .proxies import resolve_connection,ProxyStoreError

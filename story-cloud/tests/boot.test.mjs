@@ -772,3 +772,48 @@ test('Compatible UI keeps the old policy and actual budget until the backend upg
  assert.match(html,/Premium — только просмотр/);assert.doesNotMatch(html,/Каждому второму/);
  assert.match(html,/<small> \/ 200/);assert.doesNotMatch(html,/\/ 777/);
 });
+
+test('Recovery opens the official appeal even before the safety backend upgrade',async()=>{
+ const h=await harness((p,_,o)=>taskNormal(p,o));
+ await h.clickAction('recovery-open');const html=h.elements['#dialog'].innerHTML;
+ assert.match(html,/Разморозка/);assert.match(html,/https:\/\/t.me\/SpamBot/);
+ assert.match(html,/после обновления серверного модуля/);
+ assert.equal(h.requests.some(r=>r.path.includes('/recovery/')),false);
+});
+
+test('Recovery status is account scoped, escaped and never claims automatic appeal submission',async()=>{
+ let safety={status:'frozen',blocked:true,can_resume:false,message:'<script>bad</script>',appeal_url:'javascript:bad()',delete_at:1900000000,reactions_enabled:false};
+ const h=await harness((p,_,o)=>{
+  if(p==='/api/state')return json({...taskState(1),safety_version:1,account_safety:safety});
+  if(p==='/api/account/recovery/check'){safety={...safety,status:'recovered',can_resume:true,message:'Проверено'};return json({ok:true,safety});}
+  return taskNormal(p,o);
+ });
+ assert.match(h.elements['#app'].innerHTML,/Действия аккаунта остановлены/);
+ await h.clickAction('recovery-open');let html=h.elements['#dialog'].innerHTML;
+ assert.match(html,/&lt;script&gt;/);assert.doesNotMatch(html,/href='javascript:|<script>/);
+ assert.match(html,/Это не дата автоматической разморозки/);assert.match(html,/без отправки сообщений/);
+ await h.clickAction('recovery-check');html=h.elements['#dialog'].innerHTML;
+ assert.match(html,/Продолжить без автореакций/);
+ const req=h.requests.find(r=>r.path==='/api/account/recovery/check');
+ assert.equal(req.options.method,'POST');assert.equal(req.options.headers['X-Story-Account'],'1');assert.equal(req.options.headers['X-CSRF-Token'],'test-csrf');
+});
+
+test('Recovery observation and reaction settings send explicit opt-ins only',async()=>{
+ const safety={status:'active',blocked:false,reactions_enabled:false};
+ const h=await harness((p,_,o)=>p==='/api/state'?json({...taskState(1),safety_version:1,account_safety:safety}):p.includes('/recovery/watch')||p.includes('/safety/reactions')?json({ok:true,safety}):taskNormal(p,o));
+ await h.clickAction('recovery-open');assert.match(h.elements['#dialog'].innerHTML,/раз в 15 минут в течение 24 часов/);
+ assert.equal(h.requests.some(r=>r.path.includes('/recovery/')),false);
+ await h.clickAction('recovery-watch',{enabled:'true'});await h.clickAction('safety-reactions',{enabled:'true'});
+ for(const path of ['/api/account/recovery/watch','/api/account/safety/reactions']){
+  assert.deepEqual(JSON.parse(h.requests.find(r=>r.path===path).options.body),{enabled:true});
+ }
+});
+
+test('A late recovery check cannot replace a newly opened task form',async()=>{
+ let resolve;const pending=new Promise(r=>resolve=r),safety={status:'frozen',blocked:true,reactions_enabled:false};
+ const h=await harness((p,_,o)=>p==='/api/state'?json({...taskState(1),safety_version:1,account_safety:safety}):p==='/api/account/recovery/check'?pending:taskNormal(p,o));
+ await h.clickAction('recovery-open');const checking=h.clickAction('recovery-check');await h.settle();
+ await h.clickAction('new-task');const form=h.elements['#dialog'].innerHTML;
+ resolve(json({ok:true,safety}));await checking;
+ assert.equal(h.elements['#dialog'].innerHTML,form);
+});
