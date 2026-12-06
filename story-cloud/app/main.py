@@ -27,7 +27,8 @@ from .archive import ArchiveError, MAX_UPLOAD, extract_tdata
 from .config import Config
 from .db import DB, now
 from .accounts import AccountHub, MAX_ACCOUNTS
-from .channels import create_channel as create_owned_channel
+from .channels import create_channel as create_owned_channel, sync_channels
+from .account_appeal import begin_appeal, stop_appeal, public_appeal
 from .channel_posts import MAX_CHANNEL_POSTS
 from .telegram import TelegramError, TelegramGateway, normalize_chat, api_credentials
 from .worker import VIEW_LIMIT_24H, Worker
@@ -400,7 +401,8 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 'masslook_tasks':list_tasks(db),
                 'stats':{'people':counts['people'],'active':counts['active'],'views_24h':budget['confirmed']},
                 'view_budget':budget,'reaction_limit_24h':REACTION_LIMIT_24H,'reaction_policy_version':REACTION_POLICY_VERSION,
-                'safety_version':1,'account_safety':public_safety(db),
+                'safety_version':1,'account_safety':public_safety(db),'appeal_version':1,
+                'account_appeal':public_appeal(db,gateway.cipher),'channel_management_version':2,
                 'view_limit_24h':VIEW_LIMIT_24H,'cooldown_until':cooldown['value'] if cooldown else 0,
                 'telegram_api_configured':bool(config.telegram_api_id and config.telegram_api_hash) or config.public_api_defaults,
                 'telegram_api_mode':'custom' if config.telegram_api_id and config.telegram_api_hash else 'public' if config.public_api_defaults else 'required',
@@ -551,6 +553,31 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
         except SnapshotError as exc:raise HTTPException(503,str(exc)) from None
         except Exception as exc:return error_response(exc)
 
+    @app.post('/api/account/recovery/appeal')
+    async def recovery_appeal(login=Depends(authenticated)):
+        need_account()
+        if gateway.lock.locked():raise HTTPException(409,'Аккаунт занят. Дождитесь окончания текущего действия.')
+        try:
+            async with gateway.lock:
+                if storage:await storage.flush()
+                result=begin_appeal(db,gateway.cipher)
+                if storage:await storage.flush()
+                return {'ok':True,'appeal':result,'safety':public_safety(db)}
+        except SnapshotError as exc:raise HTTPException(503,str(exc)) from None
+        except Exception as exc:return error_response(exc)
+
+    @app.post('/api/account/recovery/appeal-stop')
+    async def recovery_appeal_stop(login=Depends(authenticated)):
+        need_account()
+        if gateway.lock.locked():raise HTTPException(409,'Дождитесь окончания текущего шага апелляции.')
+        try:
+            async with gateway.lock:
+                result=stop_appeal(db,gateway.cipher)
+                if storage:await storage.flush()
+                return {'ok':True,'appeal':result,'safety':public_safety(db)}
+        except SnapshotError as exc:raise HTTPException(503,str(exc)) from None
+        except Exception as exc:return error_response(exc)
+
     @app.post('/api/account/recovery/watch')
     async def recovery_watch(body: SwitchInput,login=Depends(authenticated)):
         try:
@@ -611,6 +638,10 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
             raise HTTPException(503,str(exc)) from None
         except Exception as exc:
             return error_response(exc)
+
+    @app.post('/api/account/channels/sync')
+    async def channel_sync(login=Depends(authenticated)):
+        return await profile_action(lambda:sync_channels(db,gateway,storage),result_key='channels_sync')
 
     @app.post('/api/account/username/check')
     async def username_check(body: UsernameCheckInput,login=Depends(authenticated)):
@@ -677,6 +708,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 c.execute('DELETE FROM people_imports')
                 c.execute('DELETE FROM reaction_tasks')
                 c.execute('DELETE FROM account_safety')
+                c.execute('DELETE FROM account_appeals')
                 c.execute('DELETE FROM channel_requests')
                 c.execute('DELETE FROM channels')
                 c.execute('DELETE FROM jobs WHERE id IN (SELECT job_id FROM masslook_task_jobs)')

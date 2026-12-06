@@ -817,3 +817,37 @@ test('A late recovery check cannot replace a newly opened task form',async()=>{
  resolve(json({ok:true,safety}));await checking;
  assert.equal(h.elements['#dialog'].innerHTML,form);
 });
+
+test('An appeal starts only on an explicit click and uses the selected account and CSRF',async()=>{
+ const safety={status:'frozen',code:'ACCOUNT_FROZEN',blocked:true,reactions_enabled:false};let appeal=null;
+ const h=await harness((p,_,o)=>{
+  if(p==='/api/state')return json({...taskState(1),safety_version:1,account_safety:safety,appeal_version:1,account_appeal:appeal});
+  if(p==='/api/account/recovery/appeal'){appeal={status:'queued',running:true,message:'Подготовка'};return json({ok:true,safety,appeal});}
+  return taskNormal(p,o);
+ });
+ await h.clickAction('recovery-open');assert.match(h.elements['#dialog'].innerHTML,/Запустить апелляцию/);
+ assert.equal(h.requests.some(r=>r.path==='/api/account/recovery/appeal'),false);
+ await h.clickAction('recovery-appeal');
+ const request=h.requests.find(r=>r.path==='/api/account/recovery/appeal');
+ assert.equal(request.options.method,'POST');assert.equal(request.options.headers['X-Story-Account'],'1');
+ assert.equal(request.options.headers['X-CSRF-Token'],'test-csrf');
+ assert.match(h.elements['#dialog'].innerHTML,/Подготовка/);assert.doesNotMatch(h.elements['#dialog'].innerHTML,/Запустить апелляцию/);
+ await h.clickAction('recovery-open');assert.equal(h.requests.filter(r=>r.path==='/api/account/recovery/appeal').length,1);
+});
+
+test('Bot replies are escaped and personal steps clearly require owner participation',async()=>{
+ const h=await harness((p,_,o)=>p==='/api/state'?json({...taskState(1),safety_version:1,
+  account_safety:{status:'frozen',code:'ACCOUNT_FROZEN',blocked:true},appeal_version:1,
+  account_appeal:{status:'needs_input',message:'Нужно участие',needed:'CAPTCHA',bot_reply:'<img src=x onerror=bad()>',running:false}}):taskNormal(p,o));
+ await h.clickAction('recovery-open');const html=h.elements['#dialog'].innerHTML;
+ assert.match(html,/Нужно ваше участие/);assert.match(html,/CAPTCHA/);assert.match(html,/&lt;img/);
+ assert.doesNotMatch(html,/<img|Запустить апелляцию|Остановить обращение/);
+});
+
+test('Channel synchronization reads the selected account without replaying a create request',async()=>{
+ const h=await harness((p,_,o)=>p==='/api/state'?json({...scopedState(Number(o?.headers?.['X-Story-Account']||1)),channel_management_version:2}):p==='/api/account/channels/sync'?json({ok:true,channels_sync:{synced:1}}):scopedNormal(p,o));
+ await h.clickAction('select-account',{slot:'2'});await h.clickAction('channel-sync');
+ const req=h.requests.find(r=>r.path==='/api/account/channels/sync');
+ assert.equal(req.options.method,'POST');assert.equal(req.options.headers['X-Story-Account'],'2');
+ assert.equal(h.requests.some(r=>r.path==='/api/account/channels'),false);
+});

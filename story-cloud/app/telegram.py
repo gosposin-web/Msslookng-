@@ -13,9 +13,10 @@ from telethon import TelegramClient, functions, types, errors
 from telethon.sessions import StringSession
 
 from .db import now
-from .account_access import AccountAccessError, inspect_account
+from .account_access import AccountAccessError, ChannelCreateRejected, account_error, inspect_account
 from .channel_posts import parse_post_link, PostForwardUncertain
 from .telegram_rpc import preserve_no_updates_decoder
+from .appeal_gateway import AppealGateway, request_allowed as appeal_request_allowed
 
 preserve_no_updates_decoder()
 
@@ -140,7 +141,7 @@ class Page:
     title: str
 
 
-class TelegramGateway:
+class TelegramGateway(AppealGateway):
     def __init__(self, db, cipher):
         self.db = db
         self.cipher = cipher
@@ -204,9 +205,10 @@ class TelegramGateway:
             self_read=(isinstance(request,functions.users.GetUsersRequest) and len(request.id)==1
                        and isinstance(request.id[0],types.InputUserSelf))
             recovery=getattr(self,'_checking_recovery',False)
+            appeal=appeal_request_allowed(self,request)
             if recovery:
                 if not (config or self_read):raise AccountAccessError('ACCOUNT_CHECK_FAILED','Проверка восстановления допускает только чтение своего статуса.')
-            elif not config:require_active(self.db)
+            elif not (config or appeal):require_active(self.db)
             try:return await original(sender,request,*args,**kwargs)
             except Exception as exc:
                 if not recovery:protect(self.db,account_error(exc))
@@ -459,13 +461,31 @@ class TelegramGateway:
         return username.lower()
 
     async def create_channel(self, title, about):
-        client=await self.client_for_account()
-        result=await client(functions.channels.CreateChannelRequest(title=title,about=about,broadcast=True,megagroup=False))
-        channel=next((c for c in getattr(result,'chats',[]) if isinstance(c,types.Channel) and getattr(c,'broadcast',False)),None)
-        if not channel or not channel.access_hash:
+        try:client=await self.client_for_account()
+        except Exception as exc:raise ChannelCreateRejected(account_error(exc),'connect') from None
+        try:
+            result=await client(functions.channels.CreateChannelRequest(title=title,about=about,broadcast=True,megagroup=False))
+        except errors.RPCError as exc:
+            if 400<=exc.code<500:
+                raise ChannelCreateRejected(account_error(exc),'telegram') from None
+            raise
+        channels=[c for c in getattr(result,'chats',[]) if isinstance(c,types.Channel)
+                  and getattr(c,'broadcast',False) and getattr(c,'creator',False)]
+        channel=channels[0] if len(channels)==1 else None
+        if not channel or channel.access_hash is None:
             raise AccountAccessError('CHANNEL_CREATE_UNCERTAIN','Результат создания канала не подтверждён.','Проверьте список каналов в Telegram перед новой попыткой.')
         return {'id':str(channel.id),'title':channel.title,'username':channel.username,
                 'peer':self.cipher.encrypt(json.dumps({'id':channel.id,'hash':channel.access_hash}).encode())}
+
+    async def owned_channels(self):
+        client=await self.client_for_account()
+        rows=[]
+        async for dialog in client.iter_dialogs(limit=200):
+            c=dialog.entity
+            if isinstance(c,types.Channel) and c.broadcast and c.creator and c.access_hash is not None:
+                rows.append({'id':str(c.id),'title':c.title,'username':c.username,
+                    'peer':self.cipher.encrypt(json.dumps({'id':c.id,'hash':c.access_hash}).encode())})
+        return rows
 
     async def prepare_channel_post(self, link):
         parsed = parse_post_link(link)

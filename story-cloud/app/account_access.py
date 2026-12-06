@@ -19,6 +19,15 @@ class AccountAccessError(ValueError):
         return result
 
 
+class ChannelCreateRejected(AccountAccessError):
+    """The create RPC was not sent, or Telegram explicitly rejected it."""
+    def __init__(self, error, stage):
+        super().__init__(error.code,str(error),error.hint,appeal_url=error.appeal_url,
+                         freeze_until=error.freeze_until,retry_after=error.retry_after)
+        self.stage=stage
+        self.cached_restriction=getattr(error,'cached_restriction',False)
+
+
 def json_value(value):
     if isinstance(value, dict):
         return value
@@ -91,6 +100,10 @@ def account_error(exc):
     if isinstance(exc, AccountAccessError):
         return exc
     name = type(exc).__name__
+    if isinstance(exc,errors.RPCError):
+        name={'FROZEN_METHOD_INVALID':'FrozenMethodInvalidError',
+              'FROZEN_PARTICIPANT_MISSING':'FrozenParticipantMissingError',
+              'USER_RESTRICTED':'UserRestrictedError'}.get(getattr(exc,'message',''),name)
     mapping = {
         'SessionRevokedError':('SESSION_REVOKED','Сессия аккаунта отозвана или завершена.','Войдите в Telegram Desktop заново и загрузите свежий архив tdata.'),
         'SessionExpiredError':('SESSION_EXPIRED','Срок действия сессии истёк.','Войдите в Telegram Desktop заново и создайте свежий архив tdata.'),
@@ -110,6 +123,9 @@ def account_error(exc):
         'UsernamePurchaseAvailableError':('USERNAME_PURCHASE_REQUIRED','Этот username доступен только для покупки.','Выберите другой бесплатный username или управляйте покупкой в Telegram.'),
         'UsernameInvalidError':('USERNAME_INVALID','Telegram не принимает этот username.','Используйте 5–32 латинские буквы, цифры или знак подчёркивания. Окончательное решение принимает Telegram.'),
         'ChannelsAdminPublicTooMuchError':('PUBLIC_CHANNEL_LIMIT','У аккаунта достигнут лимит публичных каналов.','Освободите публичный username у ненужного канала в Telegram и повторите проверку.'),
+        'ChannelsTooMuchError':('CHANNEL_LIMIT','Telegram не разрешает этому аккаунту создавать или добавлять каналы: достигнут лимит.','Управляйте существующими каналами в Telegram. Повторные запросы не снимут ограничение.'),
+        'ChatTitleEmptyError':('CHANNEL_TITLE_INVALID','Telegram отклонил название канала.','Введите непустое название.'),
+        'ChatAboutTooLongError':('CHANNEL_ABOUT_TOO_LONG','Telegram отклонил слишком длинное описание канала.','Сократите описание.'),
         'ChatForwardsRestrictedError':('POST_PROTECTED','В исходном чате запрещена пересылка публикаций.','Эта ссылка будет пропущена. Выберите другой доступный пост.'),
         'ChannelPrivateError':('CHAT_UNAVAILABLE','Чат или канал недоступен этому аккаунту.','Проверьте доступ выбранного аккаунта в Telegram.'),
         'MessageIdInvalidError':('POST_NOT_FOUND','Публикация удалена или недоступна.','Проверьте ссылку на пост.'),

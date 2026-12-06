@@ -79,6 +79,9 @@ class DB:
                     checked_at INTEGER NOT NULL DEFAULT 0,next_check INTEGER NOT NULL DEFAULT 0,watch_until INTEGER NOT NULL DEFAULT 0,
                     reactions_enabled INTEGER NOT NULL DEFAULT 0,failures INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 0,
                     view_failures INTEGER NOT NULL DEFAULT 0,reaction_failures INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS account_appeals (
+                    account_id TEXT PRIMARY KEY,status TEXT NOT NULL,payload BLOB NOT NULL,
+                    next_run INTEGER NOT NULL,expires_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS source_imports (
                     id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS source_import_jobs (

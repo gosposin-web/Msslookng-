@@ -2,10 +2,12 @@
 import asyncio
 import hashlib
 import json
+import logging
 import re
 
 from telethon.errors import FloodWaitError
-from .account_access import AccountAccessError, account_error
+from .account_access import AccountAccessError, ChannelCreateRejected, account_error
+from .account_safety import require_active, protect
 from .db import now
 from .snapshot import SnapshotError
 from .channel_posts import parse_post_links
@@ -35,7 +37,7 @@ async def create_channel(db,gateway,storage,title,about,username,pin,request_id,
     previous=db.one('SELECT * FROM channel_requests WHERE id=?',(request_id,))
     channel=None
     if previous:
-        if previous['fingerprint']!=fingerprint:
+        if previous['fingerprint']!=fingerprint and previous['status']!='retryable':
             raise AccountAccessError('REQUEST_CONFLICT','Этот запрос уже относится к другим настройкам канала.')
         if previous['status']=='done':
             return json.loads(previous['result'])|{'replayed':True}
@@ -47,8 +49,9 @@ async def create_channel(db,gateway,storage,title,about,username,pin,request_id,
             if not channel:
                 raise AccountAccessError('CHANNEL_RESULT_MISSING','Результат создания недоступен. Проверьте Telegram.')
     if channel is None:
+        require_active(db)
         await gateway.check_channel_username(username)
-        db.execute("INSERT INTO channel_requests VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status='creating'",
+        db.execute("INSERT INTO channel_requests VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status='creating',fingerprint=excluded.fingerprint,result='{}'",
                    (request_id,fingerprint,'{}','creating',now()))
         if storage:
             await storage.flush()
@@ -57,12 +60,20 @@ async def create_channel(db,gateway,storage,title,about,username,pin,request_id,
             channel=await gateway.create_channel(title,about)
             if storage and (not storage.ready or generation!=storage.restore_generation):
                 raise SnapshotError('Канал мог быть создан. Проверьте Telegram перед повтором.')
-        except FloodWaitError:
-            db.execute("UPDATE channel_requests SET status='retryable' WHERE id=?",(request_id,))
-            raise
+        except (ChannelCreateRejected,FloodWaitError) as exc:
+            error=account_error(exc)
+            if generation!=getattr(storage,'restore_generation',0):raise SnapshotError('Хранилище восстановлено во время создания канала.') from None
+            protect(db,error)
+            db.execute("UPDATE channel_requests SET status='retryable',result=? WHERE id=?",
+                       (json.dumps({'code':error.code,'stage':getattr(exc,'stage','telegram')}),request_id))
+            logging.getLogger('uvicorn.error.story_cloud').warning('channel_create_rejected slot=%s stage=%s code=%s',getattr(db,'slot',1),getattr(exc,'stage','telegram'),error.code)
+            if storage:await storage.flush()
+            raise error from None
         except BaseException as exc:
             if generation==getattr(storage,'restore_generation',0):
                 db.execute("UPDATE channel_requests SET status='uncertain' WHERE id=?",(request_id,))
+                if storage:await storage.flush()
+            logging.getLogger('uvicorn.error.story_cloud').warning('channel_create_uncertain slot=%s exception=%s',getattr(db,'slot',1),type(exc).__name__)
             if isinstance(exc,(asyncio.CancelledError,SnapshotError)):
                 raise
             raise AccountAccessError('CHANNEL_CREATE_UNCERTAIN','Результат создания канала не подтверждён.',
@@ -102,3 +113,17 @@ async def create_channel(db,gateway,storage,title,about,username,pin,request_id,
         c.execute("UPDATE channel_requests SET status='done',result=? WHERE id=?",(json.dumps(result,ensure_ascii=False),request_id))
     db.event('Канал создан.'+(' Закреплён в профиле.' if pinned else ''))
     return result
+
+
+async def sync_channels(db,gateway,storage=None):
+    """Read existing channels; never retry an ambiguous create or match by title."""
+    generation=getattr(storage,'restore_generation',0)
+    rows=await gateway.owned_channels()
+    if storage and (not storage.ready or generation!=storage.restore_generation):
+        raise SnapshotError('Хранилище восстановлено во время чтения каналов. Повторите проверку.')
+    with db.connect() as c:
+        for row in rows:
+            c.execute('''INSERT INTO channels(id,title,username,peer,created_at) VALUES(?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET title=excluded.title,username=excluded.username,peer=excluded.peer''',
+                (row['id'],row['title'],row.get('username'),row['peer'],now()))
+    return {'synced':len(rows),'limit':200}

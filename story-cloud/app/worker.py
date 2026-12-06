@@ -15,6 +15,7 @@ from .diagnostics import view_diagnostic
 from .policy import VIEW_LIMIT_24H, REACTION_LIMIT_24H, author_reaction
 from .account_safety import (state as safety_state, protect, BLOCK_CODES, require_active,
                              check_recovery, effect_failed, effect_succeeded)
+from .account_appeal import advance_appeal
 
 ACTIVE = ('queued','running','waiting','paused')
 TERMINAL = ('done','failed','cancelled')
@@ -46,6 +47,7 @@ class Worker:
                     self.log_recovery_state()
                     recovered_generation=generation
                     needs_recovery=False
+                await advance_appeal(self.db,self.gateway,self.storage)
                 if safety_state(self.db)['watch_until']>now():
                     await check_recovery(self.db,self.gateway,self.storage,automatic=True)
                 self.db.resume_automatic()
