@@ -9,6 +9,7 @@ from telethon import errors
 
 from .account_access import AccountAccessError, account_error
 from .snapshot import SnapshotError
+from .work_schedule import WorkWindowClosed, require_open
 
 MAX_CHANNEL_POSTS = 20
 FATAL_ACCOUNT_ERRORS = {'SESSION_REVOKED', 'SESSION_EXPIRED', 'SESSION_INVALID',
@@ -135,6 +136,7 @@ async def process_posts(worker, job):
         db.update_job(job['id'], payload=payload)
         return 0
     try:
+        require_open(db)
         confirmed = await gateway.forward_channel_post(payload['channel_id'], plan,
                         payload.get('hide_author', False), payload['sending']['random_ids'])
         worker.ensure_snapshot(job)
@@ -142,7 +144,7 @@ async def process_posts(worker, job):
             raise PostForwardUncertain()
     except (asyncio.CancelledError, SnapshotError):
         raise
-    except errors.FloodWaitError:
+    except (errors.FloodWaitError, WorkWindowClosed):
         payload.pop('sending', None)
         db.update_job(job['id'], payload=payload)
         raise

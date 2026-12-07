@@ -21,7 +21,7 @@ async function harness(responder,wakeUrl='',returned=false){
  const document={body:{append(frame){frames.push(frame);}},querySelector:selector=>elements[selector]||null,getElementById:id=>elements['#'+id]||null,createElement:()=>el(),querySelectorAll:()=>[],visibilityState:'visible',activeElement:null,
   addEventListener(type,handler){(handlers[type]??=[]).push(handler);}};
  class ClockDate extends Date{static now(){return clock;}}
- class BrowserFormData extends FormData{constructor(form){super();for(const [name,value] of Object.entries(form?.fields||{}))this.append(name,value);}}
+ class BrowserFormData extends FormData{constructor(form){super();for(const [name,value] of Object.entries(form?.fields||{}))for(const item of (Array.isArray(value)?value:[value]))this.append(name,item);}}
  const window={scrollTo(){},location:{hash:returned?'#server-started':'',pathname:'/',search:'',replace:url=>navigations.push(url)},history:{replaceState(){}},addEventListener(type,handler){(handlers['window:'+type]??=[]).push(handler);}};
  const context=vm.createContext({console,document,window,Date:ClockDate,Intl,Set,URL,URLSearchParams,FormData:BrowserFormData,AbortController,crypto:webcrypto,
   fetch:async(path,options)=>{requests.push({path,options});return responder(path,requests.length,options);},
@@ -919,4 +919,45 @@ test('Channel synchronization reads the selected account without replaying a cre
  const req=h.requests.find(r=>r.path==='/api/account/channels/sync');
  assert.equal(req.options.method,'POST');assert.equal(req.options.headers['X-Story-Account'],'2');
  assert.equal(h.requests.some(r=>r.path==='/api/account/channels'),false);
+});
+
+function workState(mode='always'){return {settings:{mode,timezone:'Europe/Moscow',intervals:mode==='intervals'?[{start:'11:00',end:'15:00'},{start:'19:00',end:'23:30'}]:[]},allowed:mode==='always',next_open_at:mode==='intervals'?1900000000:0,closes_at:0,invalid:false};}
+test('Work schedule is available in tasks and accounts with explicit timezone and overnight help',async()=>{
+ const h=await harness((p,_,o)=>p==='/api/state'?json({...taskState(1),free_mode:true,work_schedule_version:1,work_schedule:workState()}):taskNormal(p,o));
+ await h.clickAction('go-jobs');let html=h.elements['#app'].innerHTML;
+ assert.match(html,/Время работы · аккаунт 1/);assert.match(html,/Круглосуточно/);assert.match(html,/Europe\/Moscow/);
+ assert.match(html,/11:00/);assert.match(html,/23:30/);assert.match(html,/переход через полночь/);assert.match(html,/пропущенные интервалы не догоняются/);
+ assert.equal(h.requests.some(r=>r.path==='/api/account/work-schedule'),false);
+ await h.clickAction('go-account');assert.match(h.elements['#app'].innerHTML,/work-schedule-form/);
+});
+test('Multiple work windows save as an account-scoped CSRF-protected request',async()=>{
+ let schedule=workState();
+ const h=await harness((p,_,o)=>{
+  if(p==='/api/state')return json({...scopedState(Number(o?.headers?.['X-Story-Account']||1)),work_schedule_version:1,work_schedule:schedule});
+  if(p==='/api/account/work-schedule'){schedule={...schedule,settings:JSON.parse(o.body)};return json({ok:true,work_schedule:schedule});}
+  return scopedNormal(p,o);
+ });
+ await h.clickAction('select-account',{slot:'2'});
+ await h.submitForm('work-schedule-form',{mode:'intervals',timezone:'Europe/Moscow',window_start:['11:00','19:00'],window_end:['15:00','23:30']});
+ const r=h.requests.find(r=>r.path==='/api/account/work-schedule');
+ assert.deepEqual(JSON.parse(r.options.body),{mode:'intervals',timezone:'Europe/Moscow',intervals:[{start:'11:00',end:'15:00'},{start:'19:00',end:'23:30'}]});
+ assert.equal(r.options.headers['X-Story-Account'],'2');assert.equal(r.options.headers['X-CSRF-Token'],'test-csrf');
+});
+test('Round-the-clock selection explicitly clears the old intervals',async()=>{
+ const h=await harness((p,_,o)=>p==='/api/state'?json({...taskState(1),work_schedule_version:1,work_schedule:workState('intervals')}):p==='/api/account/work-schedule'?json({ok:true,work_schedule:workState()}):taskNormal(p,o));
+ await h.submitForm('work-schedule-form',{mode:'always',timezone:'UTC',window_start:['11:00'],window_end:['15:00']});
+ const r=h.requests.find(r=>r.path==='/api/account/work-schedule');assert.deepEqual(JSON.parse(r.options.body),{mode:'always',timezone:'UTC',intervals:[]});
+});
+test('Unsupported backends and invalid local windows never receive a schedule write',async()=>{
+ const old=await harness((p,_,o)=>taskNormal(p,o));await old.clickAction('go-jobs');assert.doesNotMatch(old.elements['#app'].innerHTML,/work-schedule-form/);
+ await old.submitForm('work-schedule-form',{mode:'always',timezone:'UTC'});assert.equal(old.requests.some(r=>r.path==='/api/account/work-schedule'),false);
+ const h=await harness((p,_,o)=>p==='/api/state'?json({...taskState(1),work_schedule_version:1,work_schedule:workState()}):taskNormal(p,o));
+ await h.submitForm('work-schedule-form',{mode:'intervals',timezone:'UTC',window_start:['11:00'],window_end:['11:00']});
+ assert.equal(h.requests.some(r=>r.path==='/api/account/work-schedule'),false);
+});
+test('Closed work window shows automatic next start and preserves other stops',async()=>{
+ const h=await harness((p,_,o)=>p==='/api/state'?json({...taskState(1),work_schedule_version:1,work_schedule:workState('intervals')}):taskNormal(p,o));
+ await h.clickAction('go-jobs');const html=h.elements['#app'].innerHTML;
+ assert.match(html,/Вне рабочего времени. Следующее окно:/);assert.match(html,/Ручные паузы, ограничения аккаунта и ожидания Telegram сохраняются/);
+ assert.match(html,/поданная апелляция работают отдельно/);
 });

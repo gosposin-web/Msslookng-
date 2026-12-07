@@ -17,6 +17,7 @@ from .account_safety import (state as safety_state, protect, BLOCK_CODES, requir
                              check_recovery, effect_failed, effect_succeeded)
 from .account_appeal import advance_appeal
 from .reaction_limits import author_used, pacing_budget, wait_message, record_flood_wait, reserve_attempt
+from .work_schedule import WorkWindowClosed, require_open, defer_job
 
 ACTIVE = ('queued','running','waiting','paused')
 TERMINAL = ('done','failed','cancelled')
@@ -119,6 +120,7 @@ class Worker:
                     generation=job['_restore_generation']
                     for step in range(max(1,min(READ_QUANTUM_STEPS,read_steps))):
                         self.ensure_snapshot(job)
+                        require_open(self.db)
                         delay=await action(job)
                         if job['kind']!='masslook' or delay or time.monotonic()-started>=READ_QUANTUM_SECONDS:
                             break
@@ -131,6 +133,10 @@ class Worker:
                 await self.storage.flush()
         except asyncio.CancelledError:
             raise
+        except WorkWindowClosed:
+            self.ensure_snapshot(job)
+            defer_job(self.db,job_id)
+            if self.storage:await self.storage.flush()
         except SnapshotError as exc:
             current=self.db.job(job_id)
             if current and current['status'] in ('running','queued'):
@@ -445,12 +451,13 @@ class Worker:
                     return 0
                 try:
                     require_active(self.db)
+                    require_open(self.db)
                     accepted=await self.gateway.register_views(person,ids)
                     if accepted is not True:raise ViewNotConfirmedError('Telegram не подтвердил просмотр. Счётчик не увеличен.')
                     self.ensure_snapshot(job)
                     logging.getLogger('uvicorn.error.story_cloud').info(
                         'telegram_view_rpc_acknowledged method=ReadStories count=%s slot=%s',len(ids),getattr(self.db,'slot',1))
-                except (FloodWaitError,FloodPremiumWaitError):
+                except (FloodWaitError,FloodPremiumWaitError,WorkWindowClosed):
                     p.pop('uncertain',None)
                     self.db.update_job(job['id'],payload=p)
                     with self.db.connect() as c:
@@ -594,8 +601,13 @@ class Worker:
                 self.db.execute("UPDATE reaction_tasks SET status='pending' WHERE account_id=? AND user_id=? AND story_id=?",key)
                 self.db.execute('DELETE FROM reaction_send_attempts WHERE id=?',(attempt,))
                 return 0
+            require_open(self.db)
             await self.gateway.react_story(person,task['story_id'],emoji=task['emoji'])
             self.ensure_snapshot(job)
+        except WorkWindowClosed:
+            self.db.execute("UPDATE reaction_tasks SET status='pending' WHERE account_id=? AND user_id=? AND story_id=?",key)
+            self.db.execute('DELETE FROM reaction_send_attempts WHERE id=?',(attempt,))
+            raise
         except (FloodWaitError,FloodPremiumWaitError):
             self.db.execute("UPDATE reaction_tasks SET status='pending' WHERE account_id=? AND user_id=? AND story_id=?",key)
             raise

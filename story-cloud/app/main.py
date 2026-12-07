@@ -30,6 +30,7 @@ from .accounts import AccountHub, MAX_ACCOUNTS
 from .channels import create_channel as create_owned_channel, sync_channels
 from .account_appeal import begin_appeal, stop_appeal, public_appeal
 from .reaction_limits import pacing_budget, save_settings as save_reaction_settings, record_flood_wait
+from .work_schedule import state as work_state, save as save_work_schedule
 from .channel_posts import MAX_CHANNEL_POSTS
 from .telegram import TelegramError, TelegramGateway, normalize_chat, api_credentials
 from .worker import VIEW_LIMIT_24H, Worker
@@ -141,6 +142,13 @@ class ReactionPacingInput(BaseModel):
     minute_limit: int = Field(ge=1,le=30,strict=True)
     hour_limit: int = Field(ge=1,le=777,strict=True)
     interval_seconds: int = Field(ge=1,le=300,strict=True)
+
+
+class WorkScheduleInput(BaseModel):
+    model_config = {'extra': 'forbid'}
+    mode: Literal['always','intervals']
+    timezone: str = Field(min_length=1,max_length=64)
+    intervals: list[dict[str,str]] = Field(default_factory=list,max_length=8)
 
 
 class ProxyAssignmentInput(BaseModel):
@@ -409,6 +417,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 'stats':{'people':counts['people'],'active':counts['active'],'views_24h':budget['confirmed']},
                 'view_budget':budget,'reaction_limit_24h':REACTION_LIMIT_24H,'reaction_policy_version':REACTION_POLICY_VERSION,
                 'reaction_pacing_version':1,'reaction_pacing':pacing_budget(db),
+                'work_schedule_version':1,'work_schedule':work_state(db),
                 'safety_version':1,'account_safety':public_safety(db),'appeal_version':1,
                 'account_appeal':public_appeal(db,gateway.cipher),'channel_management_version':2,
                 'view_limit_24h':VIEW_LIMIT_24H,'cooldown_until':cooldown['value'] if cooldown else 0,
@@ -627,6 +636,24 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                     if not storage.ready or generation!=storage.restore_generation:
                         raise SnapshotError('Хранилище восстановлено во время сохранения настроек. Повторите действие.')
                 return {'ok':True,'reaction_pacing':result}
+        except SnapshotError as exc:raise HTTPException(503,str(exc)) from None
+        except Exception as exc:return error_response(exc)
+
+    @app.post('/api/account/work-schedule')
+    async def account_work_schedule(body: WorkScheduleInput,login=Depends(authenticated)):
+        need_account()
+        if gateway.lock.locked():raise HTTPException(409,'Аккаунт занят. Дождитесь завершения текущего шага.')
+        try:
+            async with gateway.lock:
+                if storage:await storage.flush()
+                generation=getattr(storage,'restore_generation',0)
+                result=save_work_schedule(db,body.model_dump())
+                if storage:
+                    await storage.flush()
+                    if not storage.ready or generation!=storage.restore_generation:
+                        raise SnapshotError('Хранилище восстановлено во время сохранения расписания. Повторите действие.')
+                return {'ok':True,'work_schedule':result}
+        except ValueError as exc:raise HTTPException(422,str(exc)) from None
         except SnapshotError as exc:raise HTTPException(503,str(exc)) from None
         except Exception as exc:return error_response(exc)
 

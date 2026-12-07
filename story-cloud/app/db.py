@@ -222,11 +222,14 @@ class DB:
                       [*fields.values(),job_id])
 
     def claim(self):
+        from .work_schedule import state as work_state
         with self.connect() as c:
             c.execute('BEGIN IMMEDIATE')
             if c.execute("SELECT 1 FROM account_safety s JOIN account a ON a.user_id=s.account_id WHERE s.status<>'active'").fetchone():return None
             wait = c.execute("SELECT value FROM runtime WHERE key='telegram_wait_until'").fetchone()
             if wait and wait['value']>now():
+                return None
+            if not work_state(self,connection=c)['allowed']:
                 return None
             row = c.execute("""SELECT id FROM jobs WHERE status IN ('queued','waiting') AND next_run<=?
                                AND (kind<>'masslook' OR id=(SELECT id FROM jobs WHERE kind='masslook'
