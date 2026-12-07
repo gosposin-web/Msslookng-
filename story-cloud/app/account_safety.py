@@ -4,6 +4,7 @@ import asyncio
 from .db import now
 from .account_access import AccountAccessError, account_error, frozen_error
 from .snapshot import SnapshotError
+from .reaction_limits import record_flood_wait
 
 BLOCK_CODES = {'ACCOUNT_FROZEN','ACCOUNT_BANNED','ACCOUNT_DELETED','SESSION_REVOKED',
                'SESSION_EXPIRED','SESSION_INVALID','SESSION_DUPLICATED','SPAM_RESTRICTED',
@@ -121,8 +122,7 @@ async def check_recovery(db, gateway, storage=None, *, automatic=False):
                 db.execute('UPDATE account_safety SET message=? WHERE account_id=?',
                            ('Статус не подтверждён. '+str(error),uid))
             if error.retry_after:
-                deadline=now()+error.retry_after
-                db.execute("INSERT INTO runtime VALUES('telegram_wait_until',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",(deadline,))
+                deadline=record_flood_wait(db,error.retry_after)
                 db.execute('UPDATE account_safety SET next_check=? WHERE account_id=?',(max(now()+CHECK_INTERVAL,deadline),uid))
         else:
             if storage and (not storage.ready or generation!=storage.restore_generation):raise SnapshotError('Хранилище восстановлено во время проверки.')

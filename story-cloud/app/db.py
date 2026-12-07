@@ -109,6 +109,9 @@ class DB:
                 CREATE TABLE IF NOT EXISTS channels (
                     id TEXT PRIMARY KEY,title TEXT NOT NULL,username TEXT,peer BLOB NOT NULL,
                     created_at INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS reaction_send_attempts (
+                    id TEXT PRIMARY KEY,account_id TEXT NOT NULL,user_id TEXT NOT NULL,
+                    story_id INTEGER NOT NULL,job_id TEXT NOT NULL,created_at INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS channel_requests (
                     id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,result TEXT NOT NULL,
                     status TEXT NOT NULL,created_at INTEGER NOT NULL);
@@ -117,6 +120,9 @@ class DB:
                 CREATE INDEX IF NOT EXISTS job_people_unchecked ON job_people(job_id,checked,user_id);
                 CREATE INDEX IF NOT EXISTS views_recent ON views(account_id,viewed_at);
                 CREATE INDEX IF NOT EXISTS view_attempts_recent ON view_attempts(account_id,created_at);
+                CREATE INDEX IF NOT EXISTS reaction_tasks_recent ON reaction_tasks(account_id,updated_at);
+                CREATE INDEX IF NOT EXISTS reaction_send_attempts_recent ON reaction_send_attempts(account_id,created_at);
+                CREATE INDEX IF NOT EXISTS reaction_send_attempts_story ON reaction_send_attempts(account_id,user_id,story_id);
             ''')
             additions={
                 'people':{'is_premium':'INTEGER','premium_checked_at':'INTEGER','is_transient':'INTEGER NOT NULL DEFAULT 0'},
@@ -260,12 +266,11 @@ class DB:
                 'remaining':max(0,VIEW_LIMIT_24H-used),'next_available_at':deadline}
 
     def reaction_budget(self, account_id):
+        from .reaction_limits import attempt_timestamps
         stamp=now()
-        rows=self.all("""SELECT updated_at stamp FROM reaction_tasks WHERE account_id=?
-            AND status IN ('done','sending','uncertain') AND updated_at>? ORDER BY updated_at""",
-            (account_id,stamp-WINDOW_SECONDS))
-        used=len(rows)
-        deadline=max(stamp+1,rows[used-REACTION_LIMIT_24H]['stamp']+WINDOW_SECONDS+1) if used>=REACTION_LIMIT_24H else 0
+        timestamps=attempt_timestamps(self,account_id,stamp-WINDOW_SECONDS)
+        used=len(timestamps)
+        deadline=max(stamp+1,timestamps[used-REACTION_LIMIT_24H]+WINDOW_SECONDS+1) if used>=REACTION_LIMIT_24H else 0
         return {'limit':REACTION_LIMIT_24H,'used':used,'remaining':max(0,REACTION_LIMIT_24H-used),'next_available_at':deadline}
 
     def view_limit_deadline(self, account_id):

@@ -88,3 +88,5 @@ body{background:#f3f5f9;color:var(--ink)}
 .safety-banner{align-items:center;justify-content:space-between;gap:16px}.safety-banner>div{min-width:0}.safety-banner p{margin:8px 0 0}.recovery-actions{display:flex;gap:10px;flex-wrap:wrap;margin:18px 0}#recovery-panel p{line-height:1.6}#recovery-panel .btn{white-space:normal;max-width:100%}@media(max-width:540px){.safety-banner{flex-wrap:wrap}.recovery-actions>.btn{width:100%}}
 
 #account-appeal-panel{margin:18px 0;padding:18px;border:1px solid var(--line,#d8e1ea);border-radius:14px}#account-appeal-panel .bot-reply{white-space:pre-wrap;overflow-wrap:anywhere}#account-appeal-panel details{margin:12px 0}#account-appeal-panel summary{cursor:pointer}
+
+.pacing-card{margin:16px 0}.pacing-card details,.api-setup-guide{margin:16px 0}.pacing-card summary,.api-setup-guide summary{cursor:pointer;font-weight:600}.pacing-card fieldset{margin-top:16px}.pacing-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.api-setup-guide li{margin:10px 0;line-height:1.6}@media(max-width:600px){.pacing-grid{grid-template-columns:1fr}.pacing-card .quota-heading{gap:12px;flex-wrap:wrap}}

@@ -4,7 +4,7 @@ import logging
 import sqlite3
 import time
 
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, FloodPremiumWaitError
 
 from .db import now
 from .telegram import friendly_error, PersonLookupError, TelegramError, ViewNotConfirmedError
@@ -16,6 +16,7 @@ from .policy import VIEW_LIMIT_24H, REACTION_LIMIT_24H, author_reaction
 from .account_safety import (state as safety_state, protect, BLOCK_CODES, require_active,
                              check_recovery, effect_failed, effect_succeeded)
 from .account_appeal import advance_appeal
+from .reaction_limits import author_used, pacing_budget, wait_message, record_flood_wait, reserve_attempt
 
 ACTIVE = ('queued','running','waiting','paused')
 TERMINAL = ('done','failed','cancelled')
@@ -89,9 +90,9 @@ class Worker:
 
     def wait_for_telegram(self,job_id,seconds):
         seconds=max(1,int(seconds))
-        self.db.execute("INSERT INTO runtime VALUES('telegram_wait_until',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",(now()+seconds,))
+        deadline=record_flood_wait(self.db,seconds)
         if self.db.running(job_id):
-            self.db.update_job(job_id,status='waiting',next_run=now()+seconds,message=f'Telegram попросил подождать {seconds} сек.')
+            self.db.update_job(job_id,status='waiting',next_run=deadline,message=f'Telegram попросил подождать {seconds} сек.')
             self.db.event(f'Ограничение Telegram: ожидание {seconds} сек.',job_id,'warning')
 
     async def process(self, job_id, *, read_steps=READ_QUANTUM_STEPS):
@@ -145,7 +146,7 @@ class Worker:
                     retries=job['retries']+1
                     self.db.update_job(job_id,status='waiting' if retries<=3 else 'paused',retries=retries,
                                        next_run=now()+30,message='База данных временно недоступна. Сбор будет повторён.')
-        except FloodWaitError as exc:
+        except (FloodWaitError,FloodPremiumWaitError) as exc:
             # Exact server-requested minimum. Resume cannot clear this deadline.
             self.wait_for_telegram(job_id,exc.seconds)
         except (TimeoutError,ConnectionError,OSError) as exc:
@@ -449,7 +450,7 @@ class Worker:
                     self.ensure_snapshot(job)
                     logging.getLogger('uvicorn.error.story_cloud').info(
                         'telegram_view_rpc_acknowledged method=ReadStories count=%s slot=%s',len(ids),getattr(self.db,'slot',1))
-                except FloodWaitError:
+                except (FloodWaitError,FloodPremiumWaitError):
                     p.pop('uncertain',None)
                     self.db.update_job(job['id'],payload=p)
                     with self.db.connect() as c:
@@ -484,6 +485,7 @@ class Worker:
                     raise
                 with self.db.connect() as c:
                     p['last_view_ok_at']=now()
+                    reaction_note=''
                     for story_id in ids:
                         c.execute('INSERT OR IGNORE INTO views VALUES(?,?,?,?)',
                                   (account['user_id'],person['user_id'],story_id,now()))
@@ -500,10 +502,19 @@ class Worker:
                             c.execute('INSERT INTO runtime VALUES(?,1) ON CONFLICT(key) DO UPDATE SET value=value+1',(premium_key,))
                             premium_sequence=c.execute('SELECT value FROM runtime WHERE key=?',(premium_key,)).fetchone()['value']
                         plan=author_reaction(sequence,premium,premium_sequence)
-                        for story in stories:
-                            if plan and story['id'] in ids and not story.get('has_reaction'):
-                                c.execute('INSERT OR IGNORE INTO reaction_tasks(account_id,user_id,story_id,job_id,status,expires,updated_at,emoji,author_policy) VALUES(?,?,?,?,?,?,?,?,?)',
-                                          (account['user_id'],person['user_id'],story['id'],job['id'],'pending',story['expires'],now(),*plan))
+                        eligible=[s for s in stories if s['id'] in ids and not s.get('has_reaction')]
+                        already_reacted=any(s.get('has_reaction') and s['expires']>now() for s in stories)
+                        reserved=bool(plan) and author_used(self.db,account['user_id'],person['user_id'],include_pending=True,connection=c)
+                        if plan and eligible and not already_reacted and not reserved:
+                            story=max(eligible,key=lambda s:s['id'])
+                            c.execute('INSERT OR IGNORE INTO reaction_tasks(account_id,user_id,story_id,job_id,status,expires,updated_at,emoji,author_policy) VALUES(?,?,?,?,?,?,?,?,?)',
+                                      (account['user_id'],person['user_id'],story['id'],job['id'],'pending',story['expires'],now(),*plan))
+                        elif already_reacted or reserved:
+                            reaction_note='Этому автору уже оставлена или запланирована реакция; повтор за 24 часа пропущен.'
+                        elif premium is None:
+                            reaction_note='Статус Premium не подтверждён; реакция пропущена.'
+                        elif premium is True and not plan:
+                            reaction_note='Premium: этот автор не выбран правилом каждого третьего.'
                         pending=bool(c.execute("SELECT 1 FROM reaction_tasks WHERE job_id=? AND user_id=? AND status='pending'",
                                                (job['id'],person['user_id'])).fetchone())
                     count=len(ids)
@@ -514,7 +525,7 @@ class Worker:
                     else:
                         p['position']=position+1
                     c.execute('UPDATE jobs SET payload=?,checked=checked+?,viewed=viewed+?,viewed_users=viewed_users+1,message=?,updated_at=? WHERE id=?',
-                              (json.dumps(p),int(job['kind']!='masslook'),count,'Просмотры подтверждены Telegram. '+('Отправляем выбранную реакцию.' if pending else 'Продолжаем просмотр.'),now(),job['id']))
+                              (json.dumps(p),int(job['kind']!='masslook'),count,'Просмотры подтверждены Telegram. '+('Отправляем выбранную реакцию.' if pending else reaction_note or 'Продолжаем просмотр.'),now(),job['id']))
                 effect_succeeded(self.db)
                 return 3 if pending else p['delay']
         p['position']=position+1
@@ -543,6 +554,18 @@ class Worker:
             self.db.execute("UPDATE reaction_tasks SET status='skipped',message='Автореакции отключены владельцем.',updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",
                 (now(),task['account_id'],task['user_id'],task['story_id']))
             return 0
+        if task['expires']<=now():
+            self.db.execute("UPDATE reaction_tasks SET status='skipped',message='История истекла.',updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",
+                            (now(),task['account_id'],task['user_id'],task['story_id']))
+            return 0
+        if author_used(self.db,task['account_id'],task['user_id'],exclude_story_id=task['story_id']):
+            self.db.execute("UPDATE reaction_tasks SET status='skipped',message='Этому автору уже отправлялась реакция за последние 24 часа.',updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",
+                            (now(),task['account_id'],task['user_id'],task['story_id']))
+            return 0
+        pacing=pacing_budget(self.db)
+        if not pacing['available']:
+            self.db.update_job(job['id'],status='waiting',pause_reason='reaction_rate',next_run=pacing['next_available_at'],message=wait_message(pacing))
+            return 0
         premium=await self.gateway.premium_for_person(person) if person else None
         self.ensure_snapshot(job)
         if not self.db.running(job['id']):
@@ -560,7 +583,8 @@ class Worker:
             self.db.update_job(job['id'],status='waiting',pause_reason='daily_limit',next_run=budget['next_available_at'],
                 message=f'Достигнут внутренний лимит аккаунта: {REACTION_LIMIT_24H} реакций за 24 часа. Продолжим автоматически после ожидания.')
             return 0
-        self.db.execute("UPDATE reaction_tasks SET status='sending',updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",(now(),*key))
+        attempt=reserve_attempt(self.db,task)
+        if not attempt:return 0
         try:
             if self.storage:
                 await self.storage.flush()
@@ -568,16 +592,17 @@ class Worker:
             require_active(self.db)
             if not self.db.running(job['id']) or not safety_state(self.db)['reactions_enabled']:
                 self.db.execute("UPDATE reaction_tasks SET status='pending' WHERE account_id=? AND user_id=? AND story_id=?",key)
+                self.db.execute('DELETE FROM reaction_send_attempts WHERE id=?',(attempt,))
                 return 0
             await self.gateway.react_story(person,task['story_id'],emoji=task['emoji'])
             self.ensure_snapshot(job)
-        except FloodWaitError:
+        except (FloodWaitError,FloodPremiumWaitError):
             self.db.execute("UPDATE reaction_tasks SET status='pending' WHERE account_id=? AND user_id=? AND story_id=?",key)
             raise
         except BaseException as exc:
             known={'ReactionInvalidError','StoryIdInvalidError','StoryIdEmptyError','PeerIdInvalidError','UserPrivacyRestrictedError','ChatWriteForbiddenError','UserIsBlockedError'}
             if type(exc).__name__ in known:
-                self.db.execute("UPDATE reaction_tasks SET status='skipped',message=?,updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",
+                self.db.execute("UPDATE reaction_tasks SET status='rejected',message=?,updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",
                                 ('Telegram не разрешил реакцию на эту историю.',now(),*key))
                 return 3
             if job.get('_restore_generation')==getattr(self.storage,'restore_generation',0):

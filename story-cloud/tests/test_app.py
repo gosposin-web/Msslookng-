@@ -69,7 +69,11 @@ class FakeGateway:
 
 
 @pytest.fixture
-def setup(tmp_path):
+def setup(tmp_path,monkeypatch):
+    # Legacy worker tests use instantaneous fake RPCs. Real pacing and clocks
+    # are exercised explicitly by test_reaction_limits instead of wall sleeps.
+    monkeypatch.setattr('app.reaction_limits.DEFAULT_SETTINGS',
+                        {'minute_limit':777,'hour_limit':777,'interval_seconds':0})
     config=Config(tmp_path,'a-long-test-password','a-test-encryption-secret-that-is-long-enough',cookie_secure=False)
     app=create_app(config,gateway_factory=FakeGateway,run_worker=False)
     with TestClient(app) as client:

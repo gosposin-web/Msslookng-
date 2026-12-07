@@ -12,12 +12,13 @@ SCOPED_TABLES = frozenset({
     'account', 'account_profile', 'sources', 'people', 'source_people',
     'jobs', 'job_people', 'views', 'view_attempts', 'events', 'runtime',
     'source_imports', 'source_import_jobs', 'people_imports',
-    'reaction_tasks', 'channel_requests', 'channels', 'masslook_seen',
+    'reaction_tasks', 'reaction_send_attempts', 'channel_requests', 'channels', 'masslook_seen',
     'masslook_tasks', 'masslook_task_jobs', 'account_safety', 'account_appeals',
 })
 SCOPED_INDEXES = frozenset({
     'jobs_queue', 'jobs_source_created', 'job_people_unchecked',
-    'views_recent', 'view_attempts_recent', 'reaction_tasks_pending', 'people_transient',
+    'views_recent', 'view_attempts_recent', 'reaction_tasks_pending', 'reaction_tasks_recent',
+    'reaction_send_attempts_recent', 'reaction_send_attempts_story', 'people_transient',
 })
 _NAMES = SCOPED_TABLES | SCOPED_INDEXES
 _IDENTIFIER = re.compile(r'\b(?:' + '|'.join(sorted(_NAMES, key=len, reverse=True)) + r')\b', re.I)

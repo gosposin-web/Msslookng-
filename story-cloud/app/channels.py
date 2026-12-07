@@ -8,6 +8,7 @@ import re
 from telethon.errors import FloodWaitError
 from .account_access import AccountAccessError, ChannelCreateRejected, account_error
 from .account_safety import require_active, protect
+from .reaction_limits import record_flood_wait
 from .db import now
 from .snapshot import SnapshotError
 from .channel_posts import parse_post_links
@@ -96,8 +97,7 @@ async def create_channel(db,gateway,storage,title,about,username,pin,request_id,
     except Exception as exc:
         error=account_error(exc)
         if error.retry_after:
-            db.execute("INSERT INTO runtime VALUES('telegram_wait_until',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",
-                       (now()+error.retry_after,))
+            record_flood_wait(db,error.retry_after)
         warning='Канал создан. '+str(error)+' Username и закрепление можно настроить отдельно.'
     row=db.one('SELECT * FROM channels WHERE id=?',(channel['id'],))
     result={'ok':True,'channel':public_channel(row),'account':db.public_account(),'pinned':pinned,

@@ -29,7 +29,7 @@ def test_screenshot_totals_explain_account_budget_and_expose_remaining(setup,con
     db.execute('INSERT INTO view_attempts VALUES(?,?,?,?)',('90000','confirmed',0,now()))
     state=client.get('/api/state').json()
     assert state['stats']['views_24h']==confirmed
-    assert state['view_limit_24h']==777 and state['reaction_policy_version']==3
+    assert state['view_limit_24h']==777 and state['reaction_policy_version']==4
     budget=state['view_budget']
     assert budget['confirmed']==confirmed and budget['unconfirmed']==uncertain
     assert budget['used']==200 and budget['remaining']==577
@@ -211,7 +211,8 @@ async def test_mixed_audience_uses_only_confirmed_premium_visits_for_the_third_r
     assert not any(premium_by_id[uid] is None for uid,_,_ in sent)
     # Two stories from one author still consume a single Premium visit position.
     assert db.one("SELECT value FROM runtime WHERE key='reaction_premium_sequence:90000'")['value']==6
-    assert [(uid,emoji) for uid,story,emoji in sent if premium_by_id[uid] is True and story==7]==[
+    assert len(sent)==len(selected)+sum(value is False for value in statuses)
+    assert [(uid,emoji) for uid,story,emoji in sent if premium_by_id[uid] is True and story==8]==[
         (premium_ids[2],'❤️'),(premium_ids[5],'🔥')]
 
 

@@ -14,6 +14,7 @@ from .account_access import AccountAccessError, account_error
 from .account_safety import state as safety_state, set_watch
 from .db import now
 from .snapshot import SnapshotError
+from .reaction_limits import record_flood_wait
 
 APPEAL_TEXT=('Здравствуйте. Прошу пересмотреть ограничение моего аккаунта. '
              'Готов предоставить необходимые сведения. Сообщите, пожалуйста, '
@@ -194,8 +195,7 @@ async def advance_appeal(db,gateway,storage=None):
                 # An explicit FloodWait rejects the request; transport ambiguity does not.
                 pending=data.pop('inflight',None)
                 if pending:data['pending']=pending['action']
-                until=now()+error.retry_after
-                db.execute("INSERT INTO runtime VALUES('telegram_wait_until',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",(until,))
+                until=record_flood_wait(db,error.retry_after)
                 data['message']='Telegram назначил паузу. Продолжим после её окончания.'
                 await persist('queued' if row['status']=='queued' else 'waiting',next_run=until)
             elif data.get('inflight'):

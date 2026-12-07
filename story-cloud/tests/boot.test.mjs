@@ -756,6 +756,67 @@ test('Policy v3 describes every third Premium author and always reacting to non-
  assert.doesNotMatch(html,/Каждому второму/);
 });
 
+function pacingState(){return {settings:{minute_limit:6,hour_limit:60,interval_seconds:10},minute_used:2,hour_used:12,
+ day_used:22,day_limit:777,effective_interval:10,adaptive_multiplier:1,next_available_at:0,author_window_seconds:86400};}
+
+test('Reaction controls are visible in tasks with an explicit opt-in and account-wide pacing',async()=>{
+ let safety={status:'active',blocked:false,reactions_enabled:true};
+ const h=await harness((p,_,o)=>p==='/api/state'?json({...taskState(1),safety_version:1,account_safety:safety,
+  reaction_policy_version:4,reaction_pacing_version:1,reaction_pacing:pacingState()}):p==='/api/account/safety/reactions'?
+  (safety={...safety,reactions_enabled:false},json({ok:true,safety})):taskNormal(p,o));
+ await h.clickAction('go-jobs');let html=h.elements['#app'].innerHTML;
+ assert.match(html,/Автореакции · аккаунт 1/);assert.match(html,/не более одной|Не более одной|одна реакция/);
+ assert.match(html,/2 \/ 6/);assert.match(html,/12 \/ 60/);assert.match(html,/22 \/ 777/);
+ assert.match(html,/не гарантированные безопасные нормы|не гарантированные/);
+ assert.equal(h.requests.some(r=>r.path==='/api/account/safety/reactions'),false);
+ await h.clickAction('safety-reactions',{enabled:'false'});
+ const request=h.requests.find(r=>r.path==='/api/account/safety/reactions');
+ assert.deepEqual(JSON.parse(request.options.body),{enabled:false});
+ assert.equal(request.options.headers['X-Story-Account'],'1');assert.equal(request.options.headers['X-CSRF-Token'],'test-csrf');
+ assert.match(h.elements['#app'].innerHTML,/Выключены/);
+});
+
+test('Pacing settings save explicit numeric limits with CSRF to the selected account',async()=>{
+ let pacing=pacingState();
+ const h=await harness((p,_,o)=>{
+  if(p==='/api/state')return json({...scopedState(Number(o?.headers?.['X-Story-Account']||1)),safety_version:1,
+   account_safety:{blocked:false,reactions_enabled:true},reaction_policy_version:4,reaction_pacing_version:1,reaction_pacing:pacing});
+  if(p==='/api/account/safety/reaction-pacing'){pacing={...pacing,settings:JSON.parse(o.body)};return json({ok:true,reaction_pacing:pacing});}
+  return scopedNormal(p,o);
+ });
+ await h.clickAction('select-account',{slot:'2'});
+ await h.submitForm('reaction-pacing-form',{minute_limit:'4',hour_limit:'40',interval_seconds:'15'});
+ const request=h.requests.find(r=>r.path==='/api/account/safety/reaction-pacing');
+ assert.deepEqual(JSON.parse(request.options.body),{minute_limit:4,hour_limit:40,interval_seconds:15});
+ assert.equal(request.options.headers['X-Story-Account'],'2');assert.equal(request.options.headers['X-CSRF-Token'],'test-csrf');
+});
+
+test('Automatic pacing waits show a deadline and gradual recovery instead of an unexplained pause',async()=>{
+ const pacing={...pacingState(),next_available_at:1900000000,reason:'hour',adaptive_multiplier:4,
+  effective_interval:40,adaptive_until:1900001000};
+ const h=await harness((p,_,o)=>p==='/api/state'?json({...taskState(1),safety_version:1,
+  account_safety:{reactions_enabled:true,blocked:false},reaction_policy_version:4,
+  reaction_pacing_version:1,reaction_pacing:pacing}):taskNormal(p,o));
+ await h.clickAction('go-jobs');const html=h.elements['#app'].innerHTML;
+ assert.match(html,/Автоматическое продолжение после/);assert.match(html,/интервал увеличен в 4 раза/);
+ assert.match(html,/ступенями по 15 минут/);assert.match(html,/40 сек/);
+});
+
+test('Older backends cannot expose unsupported pacing writes',async()=>{
+ const h=await harness((p,_,o)=>taskNormal(p,o));
+ await h.clickAction('go-jobs');assert.doesNotMatch(h.elements['#app'].innerHTML,/reaction-pacing-form/);
+ await h.submitForm('reaction-pacing-form',{minute_limit:'4',hour_limit:'40',interval_seconds:'15'});
+ assert.equal(h.requests.some(r=>r.path==='/api/account/safety/reaction-pacing'),false);
+});
+
+test('Account setup provides the official phone instructions and keeps API Hash a password field',async()=>{
+ const h=await harness((p,_,o)=>p==='/api/state'?json({...taskState(1),account:null,telegram_api_mode:'public',telegram_api_configured:true}):taskNormal(p,o));
+ await h.clickAction('go-account');const html=h.elements['#app'].innerHTML;
+ assert.match(html,/инструкция для телефона/);assert.match(html,/API development tools/);
+ assert.match(html,/https:\/\/my.telegram.org/);assert.match(html,/name='api_hash' type='password'/);
+ assert.match(html,/Параметры вводятся в форме ZAVOD/);assert.match(html,/Текущие сессии автоматически не меняются/);
+});
+
 test('A quota from the previous account disappears while another account is loading',async()=>{
  let resolve;const pending=new Promise(r=>resolve=r);
  const h=await harness((p,_,o)=>{
