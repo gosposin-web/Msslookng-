@@ -29,19 +29,21 @@ def create_task(db, parsed, data, *, name, filename, mode, max_users, delay, req
             raise SourceStoreError('Сначала подключите аккаунт.', 409)
         settings = json.dumps([name, mode, max_users, delay, account['user_id']], ensure_ascii=True)
         fingerprint = hashlib.sha256(data + b'\0' + settings.encode()).hexdigest()
-        previous = c.execute('SELECT id,fingerprint FROM masslook_tasks WHERE request_id=?', (request_id,)).fetchone()
+        previous = c.execute('SELECT id,fingerprint,hidden FROM masslook_tasks WHERE request_id=?', (request_id,)).fetchone()
         if previous:
             if previous['fingerprint'] != fingerprint:
                 raise SourceStoreError('Запрос уже использован с другим файлом или настройками. Откройте новую форму.', 409)
+            if previous['hidden']:
+                raise SourceStoreError('Это задание уже удалено из списка. Для нового запуска создайте новое задание.',410)
             return {'ok': True, 'id': previous['id'], 'replayed': True, 'total': len(parsed.refs)}
-        active = c.execute("""SELECT COUNT(*) n FROM masslook_tasks t WHERE t.status<>'cancelled'
+        active = c.execute("""SELECT COUNT(*) n FROM masslook_tasks t WHERE t.hidden=0 AND t.status<>'cancelled'
             AND EXISTS(SELECT 1 FROM masslook_task_jobs m JOIN jobs j ON j.id=m.job_id
             WHERE m.task_id=t.id AND j.status IN ('queued','running','waiting','paused'))""").fetchone()['n']
         if active >= MAX_ACTIVE_TASKS:
             raise SourceStoreError(f'На одном аккаунте можно создать до {MAX_ACTIVE_TASKS} незавершённых заданий.', 409)
         task_id = uuid.uuid4().hex
         stamp = now()
-        c.execute('INSERT INTO masslook_tasks VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+        c.execute('INSERT INTO masslook_tasks(id,request_id,fingerprint,name,filename,mode,max_users,delay,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                   (task_id, request_id, fingerprint, name, filename, mode, max_users, delay, 'active', stamp, stamp))
         for position, ref in enumerate(parsed.refs):
             job_id = uuid.uuid4().hex
@@ -83,6 +85,7 @@ def list_tasks(db):
         a.*,r.ref current_chat,r.job_id,r.job_status,r.message,r.next_run,r.pause_reason,f.error_json
         FROM masslook_tasks t JOIN totals a ON a.task_id=t.id LEFT JOIN current r ON r.task_id=t.id AND r.rank=1
         LEFT JOIN failures f ON f.task_id=t.id AND f.rank=1
+        WHERE t.hidden=0
         ORDER BY t.created_at DESC,t.rowid DESC LIMIT 50""")
     for row in rows:
         control = row.pop('control_status')
@@ -98,7 +101,7 @@ def list_tasks(db):
 
 
 def task_chats(db, task_id, offset=0, limit=50):
-    if not db.one('SELECT id FROM masslook_tasks WHERE id=?', (task_id,)):
+    if not db.one('SELECT id FROM masslook_tasks WHERE id=? AND hidden=0', (task_id,)):
         raise SourceStoreError('Задание не найдено.', 404)
     rows = db.all('''SELECT m.ref,m.position,j.id,j.status,j.message,j.collected,j.checked,j.found,
         j.viewed,j.viewed_users,j.unconfirmed,j.reacted,j.next_run,j.pause_reason,
@@ -120,7 +123,7 @@ def control_task(db, task_id, action):
         raise SourceStoreError('Выберите паузу, продолжение или остановку задания.')
     with db.connect() as c:
         c.execute('BEGIN IMMEDIATE')
-        task = c.execute('SELECT status FROM masslook_tasks WHERE id=?', (task_id,)).fetchone()
+        task = c.execute('SELECT status FROM masslook_tasks WHERE id=? AND hidden=0', (task_id,)).fetchone()
         if not task:
             raise SourceStoreError('Задание не найдено.', 404)
         if task['status'] == 'cancelled':

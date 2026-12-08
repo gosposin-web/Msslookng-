@@ -961,3 +961,48 @@ test('Closed work window shows automatic next start and preserves other stops',a
  assert.match(html,/Вне рабочего времени. Следующее окно:/);assert.match(html,/Ручные паузы, ограничения аккаунта и ожидания Telegram сохраняются/);
  assert.match(html,/поданная апелляция работают отдельно/);
 });
+
+test('A 500-chat backend advertises the new file cap without changing the people-file cap',async()=>{
+ const h=await harness((p,_,o)=>p==='/api/state'?json({...taskState(1),max_file_chats:500,task_delete_version:1}):taskNormal(p,o));
+ await h.clickAction('new-task');assert.match(h.elements['#dialog'].innerHTML,/До 500 чатов/);
+ await h.clickAction('import-chats');assert.match(h.elements['#dialog'].innerHTML,/до 500 уникальных чатов/);
+ await h.clickAction('import-people');assert.match(h.elements['#dialog'].innerHTML,/до 200 уникальных пользователей/);
+});
+test('Deleting a task requires an explicit scoped confirmation and removes its card',async()=>{
+ let removed=false;
+ const h=await harness((p,_,o)=>{
+  if(p==='/api/state'){const s=taskState(Number(o.headers['X-Story-Account']));return json({...s,max_file_chats:500,task_delete_version:1,masslook_tasks:removed?[]:s.masslook_tasks});}
+  if(p==='/api/masslook/tasks/task-2'&&o.method==='DELETE'){removed=true;return json({ok:true});}
+  return scopedNormal(p,o);
+ });
+ await h.clickAction('select-account',{slot:'2'});await h.clickAction('go-jobs');
+ assert.match(h.elements['#app'].innerHTML,/data-action='task-delete'/);
+ await h.clickAction('task-delete',{id:'task-2'});
+ assert.match(h.elements['#dialog'].innerHTML,/уже отправленный запрос сможет завершиться/);
+ assert.equal(h.requests.some(r=>r.options?.method==='DELETE'),false);
+ await h.clickAction('confirm-task-delete',{id:'task-2',kind:'task',slot:'2',epoch:'1'});
+ const r=h.requests.find(r=>r.path==='/api/masslook/tasks/task-2');
+ assert.equal(r.options.method,'DELETE');assert.equal(r.options.headers['X-Story-Account'],'2');assert.equal(r.options.headers['X-CSRF-Token'],'test-csrf');
+ assert.equal(h.elements['#dialog'].open,false);assert.doesNotMatch(h.elements['#app'].innerHTML,/Список 2/);
+});
+test('Completed ordinary jobs have a delete action and keep using the ordinary job endpoint',async()=>{
+ let removed=false;
+ const h=await harness((p,_,o)=>p==='/api/state'?json({...taskState(1),task_delete_version:1,jobs:removed?[]:[{id:'finished-job',kind:'view',status:'done',viewed:3,total:3}]}):p==='/api/jobs/finished-job'&&o.method==='DELETE'?(removed=true,json({ok:true})):taskNormal(p,o));
+ await h.clickAction('go-jobs');assert.match(h.elements['#app'].innerHTML,/data-action='job-delete'/);
+ await h.clickAction('job-delete',{id:'finished-job'});await h.clickAction('confirm-task-delete',{id:'finished-job',kind:'job',slot:'1',epoch:'0'});
+ assert(h.requests.some(r=>r.path==='/api/jobs/finished-job'&&r.options.method==='DELETE'));
+ assert.doesNotMatch(h.elements['#app'].innerHTML,/finished-job/);
+});
+test('Older backends retain the 200-chat hint and cannot receive unsupported delete requests',async()=>{
+ const h=await harness((p,_,o)=>taskNormal(p,o));await h.clickAction('go-jobs');
+ assert.doesNotMatch(h.elements['#app'].innerHTML,/data-action='task-delete'/);
+ await h.clickAction('new-task');assert.match(h.elements['#dialog'].innerHTML,/До 200 чатов/);
+ await h.clickAction('confirm-task-delete',{id:'task-1',kind:'task',slot:'1',epoch:'0'});
+ assert.equal(h.requests.some(r=>r.options?.method==='DELETE'),false);
+});
+test('A confirmation from a previously selected account cannot delete the current account task',async()=>{
+ const h=await harness((p,_,o)=>p==='/api/state'?json({...taskState(Number(o.headers['X-Story-Account'])),task_delete_version:1}):taskNormal(p,o));
+ await h.clickAction('task-delete',{id:'task-1'});await h.clickAction('select-account',{slot:'2'});
+ await h.clickAction('confirm-task-delete',{id:'task-1',kind:'task',slot:'1',epoch:'0'});
+ assert.equal(h.requests.some(r=>r.options?.method==='DELETE'),false);
+});

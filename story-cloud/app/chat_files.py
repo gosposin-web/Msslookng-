@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from .telegram import TelegramError, normalize_chat
 
 MAX_CHAT_FILE = 512 * 1024
-MAX_FILE_CHATS = 200
+MAX_FILE_CHATS = 500
 MAX_FILE_ROWS = 2000
 HEADERS = {'url','link','chat','chaturl','chatlink','chatid','username','telegram',
            'ссылка','чат','ссылканачат','ссылканагруппу','юзернейм','идчата'}
@@ -50,7 +50,7 @@ def parse_chat_file(data, filename):
         raise ChatFileError('Файл содержит двоичные данные. Нужен обычный текст TXT или CSV.')
     lines = text.splitlines()
     if len(lines)>MAX_FILE_ROWS:
-        raise ChatFileError('В файле слишком много строк. Оставьте до 200 уникальных чатов.')
+        raise ChatFileError(f'В файле слишком много строк. Оставьте до {MAX_FILE_CHATS} уникальных чатов.')
     delimiter = None
     if suffix=='csv':
         sample='\n'.join(line for line in lines if line.strip() and not line.lstrip().startswith('#'))[:8192]
@@ -105,7 +105,7 @@ def parse_chat_file(data, filename):
                     continue
                 seen.add(key);refs.append(ref)
                 if len(refs)>MAX_FILE_CHATS:
-                    raise ChatFileError('В одном файле допускается до 200 уникальных чатов. Разделите список на несколько файлов.')
+                    raise ChatFileError(f'В одном файле допускается до {MAX_FILE_CHATS} уникальных чатов. Разделите список на несколько файлов.')
     except csv.Error:
         raise ChatFileError('Не удалось разобрать CSV. Проверьте кавычки и разделитель или загрузите TXT: один чат на строку.') from None
     if not refs:

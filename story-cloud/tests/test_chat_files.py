@@ -59,7 +59,7 @@ def test_invalid_rows_are_bounded_and_extra_csv_columns_are_not_retained():
     (b'url\n"unterminated','bad.csv'),
     (b'https://evil.example/chat\nhttps://t.me/chat/123','bad.txt'),
     (b'x'*(MAX_CHAT_FILE+1),'large.txt'),
-    ('\n'.join(f'@group_{i}' for i in range(201)).encode(),'many.txt'),
+    ('\n'.join(f'@group_{i}' for i in range(501)).encode(),'many.txt'),
 ])
 def test_bad_file_is_rejected_before_any_write(data,filename):
     with pytest.raises(ChatFileError):
@@ -138,7 +138,7 @@ def test_fingerprint_conflicts_and_rejected_files_are_atomic(setup):
     assert upload(client,'@group_two',request_id=key).status_code==409
     assert upload(client,'@group_one',request_id=key,max_users='20').status_code==409
     assert db.one('SELECT COUNT(*) n FROM sources')['n']==1
-    assert upload(client,'\n'.join(f'@large_group_{i}' for i in range(201))).status_code==400
+    assert upload(client,'\n'.join(f'@large_group_{i}' for i in range(501))).status_code==400
     assert db.one('SELECT COUNT(*) n FROM sources')['n']==1
 
 

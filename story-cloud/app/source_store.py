@@ -61,7 +61,7 @@ def import_sources(db,parsed,data,mode,max_users,start_scans,request_id,*,auto_v
                 c.execute('INSERT INTO sources VALUES(?,?,?,?,?,?)',(source_id,ref,ref,mode,max_users,stamp))
             if not start_scans:
                 continue
-            running=c.execute("SELECT id FROM jobs WHERE source_id=? AND kind IN ('scan','masslook') AND status IN ('queued','running','waiting','paused')",(source_id,)).fetchone()
+            running=c.execute("SELECT id FROM jobs WHERE hidden=0 AND source_id=? AND kind IN ('scan','masslook') AND status IN ('queued','running','waiting','paused')",(source_id,)).fetchone()
             if running:
                 busy+=1
                 continue
@@ -96,7 +96,7 @@ def start_scan(db,source_id,*,auto_view=False,delay=15):
             raise SourceStoreError('Сначала подключите аккаунт.',409)
         if not c.execute('SELECT id FROM sources WHERE id=?',(source_id,)).fetchone():
             raise SourceStoreError('Чат не найден.',404)
-        if c.execute("SELECT id FROM jobs WHERE source_id=? AND status IN ('queued','running','waiting','paused')",(source_id,)).fetchone():
+        if c.execute("SELECT id FROM jobs WHERE hidden=0 AND source_id=? AND status IN ('queued','running','waiting','paused')",(source_id,)).fetchone():
             raise SourceStoreError('Для этого чата уже есть незавершённое задание.',409)
         job_id=uuid.uuid4().hex;stamp=now()
         kind='masslook' if auto_view else 'scan'
@@ -119,13 +119,13 @@ def control_import(db,import_id,action):
             raise SourceStoreError('Сначала подключите аккаунт.',409)
         members='id IN (SELECT job_id FROM source_import_jobs WHERE import_id=?)'
         if action=='pause':
-            changed=c.execute(f"UPDATE jobs SET status='paused',pause_reason='manual',message='Импорт приостановлен пользователем.',updated_at=? WHERE {members} AND status IN ('queued','running','waiting')",(now(),import_id)).rowcount
+            changed=c.execute(f"UPDATE jobs SET status='paused',pause_reason='manual',message='Импорт приостановлен пользователем.',updated_at=? WHERE {members} AND hidden=0 AND status IN ('queued','running','waiting')",(now(),import_id)).rowcount
         elif action=='cancel':
-            changed=c.execute(f"UPDATE jobs SET status='cancelled',pause_reason='manual',message='Импорт остановлен пользователем.',updated_at=? WHERE {members} AND status IN ('queued','running','waiting','paused','failed')",(now(),import_id)).rowcount
+            changed=c.execute(f"UPDATE jobs SET status='cancelled',pause_reason='manual',message='Импорт остановлен пользователем.',updated_at=? WHERE {members} AND hidden=0 AND status IN ('queued','running','waiting','paused','failed')",(now(),import_id)).rowcount
         else:
             wait=c.execute("SELECT value FROM runtime WHERE key='telegram_wait_until'").fetchone()
             deadline=wait['value'] if wait else 0
-            changed=c.execute(f"UPDATE jobs SET status=CASE WHEN MAX(next_run,?)>? THEN 'waiting' ELSE 'queued' END,next_run=MAX(next_run,?),retries=0,message='Импорт продолжен.',updated_at=? WHERE {members} AND status IN ('paused','failed') AND NOT EXISTS(SELECT 1 FROM jobs other WHERE other.source_id=jobs.source_id AND other.id<>jobs.id AND other.kind IN ('scan','masslook') AND other.status IN ('queued','running','waiting','paused'))",
+            changed=c.execute(f"UPDATE jobs SET status=CASE WHEN MAX(next_run,?)>? THEN 'waiting' ELSE 'queued' END,next_run=MAX(next_run,?),retries=0,message='Импорт продолжен.',updated_at=? WHERE {members} AND hidden=0 AND status IN ('paused','failed') AND NOT EXISTS(SELECT 1 FROM jobs other WHERE other.hidden=0 AND other.source_id=jobs.source_id AND other.id<>jobs.id AND other.kind IN ('scan','masslook') AND other.status IN ('queued','running','waiting','paused'))",
                               (deadline,now(),deadline,now(),import_id)).rowcount
         if not changed:
             raise SourceStoreError('Состояние заданий уже изменилось. Обновите страницу.',409)

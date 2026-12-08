@@ -84,15 +84,15 @@ def test_task_chat_pagination_file_bounds_and_missing_account_are_explicit(setup
     login(client)
     assert create(client).status_code==409
     account(db,config)
-    result=create(client,refs='\n'.join('@group_'+str(i) for i in range(200)))
+    result=create(client,refs='\n'.join('@group_'+str(i) for i in range(500)))
     assert result.status_code==200,result.text
     task_id=result.json()['id']
-    page=client.get('/api/masslook/tasks/'+task_id+'?offset=150&limit=50').json()
-    assert page['total']==200 and len(page['chats'])==50
-    assert page['chats'][0]['ref']=='@group_150'
+    page=client.get('/api/masslook/tasks/'+task_id+'?offset=450&limit=50').json()
+    assert page['total']==500 and len(page['chats'])==50
+    assert page['chats'][0]['ref']=='@group_450'
     assert client.get('/api/masslook/tasks/'+task_id+'?limit=200').status_code==400
-    assert create(client,refs='\n'.join('@group_'+str(i) for i in range(201)),key='b'*32).status_code==400
-    assert db.one('SELECT COUNT(*) n FROM jobs')['n']==200
+    assert create(client,refs='\n'.join('@group_'+str(i) for i in range(501)),key='b'*32).status_code==400
+    assert db.one('SELECT COUNT(*) n FROM jobs')['n']==500
     assert client.post('/api/masslook/tasks/'+task_id+'/control',json={'action':'cancel'}).status_code==200
     assert client.get('/api/state').json()['masslook_tasks'][0]['status']=='cancelled'
 

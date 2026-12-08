@@ -127,7 +127,9 @@ class DB:
             additions={
                 'people':{'is_premium':'INTEGER','premium_checked_at':'INTEGER','is_transient':'INTEGER NOT NULL DEFAULT 0'},
                 'jobs':{'reacted':'INTEGER NOT NULL DEFAULT 0','viewed_users':'INTEGER NOT NULL DEFAULT 0',
-                        'unconfirmed':'INTEGER NOT NULL DEFAULT 0', 'pause_reason':"TEXT NOT NULL DEFAULT ''"},
+                        'unconfirmed':'INTEGER NOT NULL DEFAULT 0', 'pause_reason':"TEXT NOT NULL DEFAULT ''",
+                        'hidden':'INTEGER NOT NULL DEFAULT 0'},
+                'masslook_tasks':{'hidden':'INTEGER NOT NULL DEFAULT 0'},
                 'account_profile':{'about':"TEXT NOT NULL DEFAULT ''",'is_premium':'INTEGER',
                     'personal_channel_id':"TEXT NOT NULL DEFAULT ''",'personal_channel_title':"TEXT NOT NULL DEFAULT ''",
                     'personal_channel_username':"TEXT NOT NULL DEFAULT ''"},
@@ -231,9 +233,9 @@ class DB:
                 return None
             if not work_state(self,connection=c)['allowed']:
                 return None
-            row = c.execute("""SELECT id FROM jobs WHERE status IN ('queued','waiting') AND next_run<=?
+            row = c.execute("""SELECT id FROM jobs WHERE hidden=0 AND status IN ('queued','waiting') AND next_run<=?
                                AND (kind<>'masslook' OR id=(SELECT id FROM jobs WHERE kind='masslook'
-                                   AND status IN ('queued','running','waiting') ORDER BY created_at,rowid LIMIT 1))
+                                   AND hidden=0 AND status IN ('queued','running','waiting') ORDER BY created_at,rowid LIMIT 1))
                                ORDER BY created_at,rowid LIMIT 1""", (now(),)).fetchone()
             if not row:
                 return None
@@ -241,10 +243,10 @@ class DB:
             return row['id']
 
     def running(self, job_id):
-        return bool(self.one("SELECT id FROM jobs WHERE id=? AND status='running'", (job_id,)))
+        return bool(self.one("SELECT id FROM jobs WHERE id=? AND hidden=0 AND status='running'", (job_id,)))
 
     def requeue(self, job_id, delay=0):
-        self.execute("UPDATE jobs SET status='queued',next_run=?,updated_at=? WHERE id=? AND status='running'", (now()+delay,now(),job_id))
+        self.execute("UPDATE jobs SET status='queued',next_run=?,updated_at=? WHERE id=? AND hidden=0 AND status='running'", (now()+delay,now(),job_id))
 
     def view_budget(self, account_id=None):
         if account_id is None:
@@ -385,7 +387,7 @@ class DB:
                 task_id='legacy_'+imported['id']
                 first=rows[0]
                 delay=json.loads(first['payload']).get('delay',15)
-                c.execute('INSERT OR IGNORE INTO masslook_tasks VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                c.execute('INSERT OR IGNORE INTO masslook_tasks(id,request_id,fingerprint,name,filename,mode,max_users,delay,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                     (task_id,task_id,imported['fingerprint'],'Ранее загруженные чаты','Список из предыдущей версии',
                      first['mode'] or 'members',first['max_users'] or 5000,delay,
                      'cancelled' if all(r['status']=='cancelled' for r in rows) else 'active',imported['created_at'],now()))
@@ -394,7 +396,7 @@ class DB:
                         (task_id,row['id'],row['ref'] or 'Удалённый чат',position))
 
     def public_job(self, row):
-        return {k: v for k,v in row.items() if k != 'payload'}
+        return {k: v for k,v in row.items() if k not in ('payload','hidden')}
 
     def public_person(self, row):
         stories = [s for s in json.loads(row['stories']) if s['expires'] > now()]
@@ -453,5 +455,10 @@ class DB:
                          AND NOT EXISTS(SELECT 1 FROM source_people sp WHERE sp.user_id=people.user_id)''')
 
     def cleanup_terminal_masslook(self):
-        for row in self.all("SELECT id FROM jobs WHERE kind='masslook' AND status IN ('done','cancelled')"):
-            self.cleanup_masslook(row['id'],final=True)
+        with self.connect() as c:
+            final="SELECT id FROM jobs WHERE kind='masslook' AND status IN ('done','cancelled')"
+            c.execute('DELETE FROM job_people WHERE job_id IN ('+final+')')
+            c.execute('DELETE FROM masslook_seen WHERE job_id IN ('+final+')')
+            c.execute('''DELETE FROM people WHERE is_transient=1
+                AND NOT EXISTS(SELECT 1 FROM job_people jp WHERE jp.user_id=people.user_id)
+                AND NOT EXISTS(SELECT 1 FROM source_people sp WHERE sp.user_id=people.user_id)''')
