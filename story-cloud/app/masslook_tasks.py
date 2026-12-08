@@ -7,6 +7,7 @@ import uuid
 from .db import now
 from .source_store import SourceStoreError
 from .diagnostics import public_view_error
+from .task_reports import REACTION_REASONS, reaction_stats
 
 MAX_ACTIVE_TASKS = 20
 
@@ -61,13 +62,17 @@ def create_task(db, parsed, data, *, name, filename, mode, max_users, delay, req
 
 
 def list_tasks(db):
-    rows = db.all("""WITH totals AS (
+    reaction_columns=','.join(f"SUM(COALESCE(json_extract(j.reaction_stats,'$.{key}'),0)) reaction_{key}"
+                              for key in REACTION_REASONS)
+    rows = db.all(f"""WITH totals AS (
         SELECT m.task_id,COUNT(*) total,
         SUM(j.status='queued') queued,SUM(j.status='running') running,
         SUM(j.status='waiting') waiting,SUM(j.status='paused') paused,
         SUM(j.status='done') done,SUM(j.status='failed') failed,SUM(j.status='cancelled') cancelled,
         SUM(j.collected) collected,SUM(j.checked) checked,SUM(j.found) found,
         SUM(j.viewed) viewed,SUM(j.viewed_users) viewed_users,SUM(j.unconfirmed) unconfirmed,SUM(j.reacted) reacted,
+        SUM(j.query_count) query_count,SUM(j.cache_hits) cache_hits,SUM(j.work_ms) work_ms,
+        SUM(j.metrics_started_at>0) tracked_runs,{reaction_columns},
         SUM(COALESCE(json_extract(j.payload,'$.skip_counts.already_seen'),0)) skipped_seen,
         SUM(COALESCE(json_extract(j.payload,'$.skip_counts.previous_unknown'),0)) skipped_unknown,
         SUM(COALESCE(json_extract(j.payload,'$.skip_counts.no_active'),0)) skipped_no_active
@@ -88,6 +93,8 @@ def list_tasks(db):
         WHERE t.hidden=0
         ORDER BY t.created_at DESC,t.rowid DESC LIMIT 50""")
     for row in rows:
+        row['reaction_stats']={key:row.pop('reaction_'+key) for key in REACTION_REASONS}
+        row['reaction_stats']=reaction_stats(row['reaction_stats'])
         control = row.pop('control_status')
         row.pop('task_id', None)
         error_json=row.pop('error_json',None)
@@ -105,11 +112,13 @@ def task_chats(db, task_id, offset=0, limit=50):
         raise SourceStoreError('Задание не найдено.', 404)
     rows = db.all('''SELECT m.ref,m.position,j.id,j.status,j.message,j.collected,j.checked,j.found,
         j.viewed,j.viewed_users,j.unconfirmed,j.reacted,j.next_run,j.pause_reason,
+        j.query_count,j.cache_hits,j.work_ms,j.metrics_started_at,j.reaction_stats,
         json_extract(j.payload,'$.last_view_error') error_json
         FROM masslook_task_jobs m JOIN jobs j ON j.id=m.job_id WHERE m.task_id=?
         ORDER BY m.position LIMIT ? OFFSET ?''', (task_id, limit, offset))
     total = db.one('SELECT COUNT(*) n FROM masslook_task_jobs WHERE task_id=?', (task_id,))['n']
     for row in rows:
+        row['reaction_stats']=reaction_stats(row['reaction_stats'])
         error_json=row.pop('error_json',None)
         row['last_view_error']=public_view_error(json.loads(error_json)) if error_json else None
     return {'chats': rows, 'total': total, 'offset': offset, 'limit': limit}

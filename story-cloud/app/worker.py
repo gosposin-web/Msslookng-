@@ -18,6 +18,9 @@ from .account_safety import (state as safety_state, protect, BLOCK_CODES, requir
 from .account_appeal import advance_appeal
 from .reaction_limits import author_used, pacing_budget, wait_message, record_flood_wait, reserve_attempt
 from .work_schedule import WorkWindowClosed, require_open, defer_job
+from .discovery import (RPC_GUARD, DiscoveryLimited, DiscoveryStopped, reserve as reserve_query,
+                        release as release_query, cache_get, cache_put,cache_get_many,cache_negatives)
+from .task_reports import bump as reaction_decision, finish_reaction
 
 ACTIVE = ('queued','running','waiting','paused')
 TERMINAL = ('done','failed','cancelled')
@@ -101,6 +104,7 @@ class Worker:
         if not job or job['status'] != 'running':
             return
         job['_restore_generation']=getattr(self.storage,'restore_generation',0)
+        measured_at=time.perf_counter()
         try:
             if self.storage:
                 await self.storage.flush()
@@ -111,6 +115,8 @@ class Worker:
                 if self.storage:
                     await self.storage.flush()
                 self.ensure_snapshot(job)
+                self.db.execute('UPDATE jobs SET metrics_started_at=?,metrics_base_checked=checked '
+                                'WHERE id=? AND metrics_started_at=0',(now(),job_id))
                 async with asyncio.timeout(45):
                     action = {'scan':self.scan,'masslook':self.masslook,'view':self.view,
                               'people_import':self.import_people,'channel_posts':self.channel_posts}.get(job['kind'])
@@ -133,6 +139,15 @@ class Worker:
                 await self.storage.flush()
         except asyncio.CancelledError:
             raise
+        except DiscoveryStopped:
+            pass
+        except DiscoveryLimited as exc:
+            self.ensure_snapshot(job)
+            if self.db.running(job_id):
+                self.db.update_job(job_id,status='waiting' if exc.deadline else 'paused',
+                                   pause_reason='discovery_budget' if exc.deadline else 'discovery_settings',
+                                   next_run=exc.deadline,message=str(exc))
+            if self.storage:await self.storage.flush()
         except WorkWindowClosed:
             self.ensure_snapshot(job)
             defer_job(self.db,job_id)
@@ -184,6 +199,49 @@ class Worker:
                 self.db.update_job(job_id,status='failed',message=message)
                 self.db.event(message,job_id,'error')
                 logging.getLogger('story_cloud.worker').warning('job_failed kind=%s exception=%s code=%s',job['kind'],type(exc).__name__,error.code)
+        finally:
+            if not self.storage or (getattr(self.storage,'ready',True) and
+                    job['_restore_generation']==getattr(self.storage,'restore_generation',0)):
+                try:
+                    self.db.execute('UPDATE jobs SET work_ms=work_ms+? WHERE id=? AND metrics_started_at>0',
+                                    (max(0,int((time.perf_counter()-measured_at)*1000)),job_id))
+                except sqlite3.OperationalError:
+                    logging.getLogger('story_cloud.worker').warning('job_metrics_unavailable')
+
+    async def query(self,job,method,*args):
+        """Meter actual low-level reads, including helper RPCs resolving peers."""
+        async def guard(cost):
+            self.ensure_snapshot(job)
+            require_active(self.db);require_open(self.db)
+            token=reserve_query(self.db,job['id'],cost)
+            try:
+                if self.storage:await self.storage.flush()
+                self.ensure_snapshot(job)
+                require_active(self.db);require_open(self.db)
+                if not self.db.running(job['id']):raise DiscoveryStopped()
+            except SnapshotError:
+                # A lost/restored checkpoint must not have its ledger edited by
+                # an old generation. An unused reservation remains conservative.
+                raise
+            except BaseException:
+                if not self.storage or (getattr(self.storage,'ready',True) and
+                        job['_restore_generation']==getattr(self.storage,'restore_generation',0)):
+                    release_query(self.db,token)
+                raise
+        context=RPC_GUARD.set(guard)
+        try:return await getattr(self.gateway,method)(*args)
+        finally:RPC_GUARD.reset(context)
+
+    async def checked_stories(self,job,person):
+        self.ensure_snapshot(job)
+        cached=cache_get(self.db,person['user_id'],full=True)
+        if cached is not None:
+            self.db.execute('UPDATE jobs SET cache_hits=cache_hits+1 WHERE id=?',(job['id'],))
+            return cached
+        result=await self.query(job,'stories',person)
+        self.ensure_snapshot(job)
+        cache_put(self.db,person['user_id'],result)
+        return result
 
     async def channel_posts(self, job):
         return await process_posts(self,job)
@@ -200,7 +258,7 @@ class Worker:
                 p['phase']='check'
                 self.db.update_job(job['id'],payload=p)
                 return 0
-            page = await self.gateway.gather(source['ref'],source['mode'],p.get('cursor',0),source['max_users']-count)
+            page = await self.query(job,'gather',source['ref'],source['mode'],p.get('cursor',0),source['max_users']-count)
             self.ensure_snapshot(job)
             if not self.db.running(job['id']):
                 return 0
@@ -218,7 +276,7 @@ class Worker:
             self.db.update_job(job['id'],status='done',message=f'Проверено {job["checked"]}; с историями: {job["found"]}.')
             self.db.event('Сбор завершён. Аудитория доступна для проверки.',job['id'])
             return 0
-        stories = await self.gateway.stories(person)
+        stories = await self.checked_stories(job,person)
         self.ensure_snapshot(job)
         # Persist success before the next request. Pause after this RPC does not lose its result.
         with self.db.connect() as c:
@@ -238,7 +296,7 @@ class Worker:
         ref = p['refs'][position]
         if p.get('phase', 'resolve') == 'resolve':
             try:
-                person = await self.gateway.resolve_person(ref)
+                person = await self.query(job,'resolve_person',ref)
             except PersonLookupError as exc:
                 self.ensure_snapshot(job)
                 if not self.db.running(job['id']):
@@ -277,7 +335,7 @@ class Worker:
         person = self.db.one('SELECT * FROM people WHERE user_id=?',(p['user_id'],))
         if not person:
             raise TelegramError('Пользователь удалён из базы. Добавьте его заново.')
-        stories = await self.gateway.stories(person)
+        stories = await self.checked_stories(job,person)
         self.ensure_snapshot(job)
         if not self.db.running(job['id']):
             return 0
@@ -309,7 +367,7 @@ class Worker:
         pending=self.db.one('''SELECT p.* FROM people p JOIN job_people jp ON jp.user_id=p.user_id
                                WHERE jp.job_id=? AND jp.checked=0 ORDER BY jp.rowid LIMIT 1''',(job['id'],))
         if pending:
-            stories=await self.gateway.stories(pending)
+            stories=await self.checked_stories(job,pending)
             self.ensure_snapshot(job)
             if not self.db.running(job['id']):return 0
             queue=p.setdefault('user_ids',[])
@@ -341,7 +399,7 @@ class Worker:
             p['gather_done']=True
             self.db.update_job(job['id'],payload=p)
             return 0
-        page=await self.gateway.gather(source['ref'],source['mode'],p.get('cursor',0),min(SCAN_PAGE_SIZE,remaining))
+        page=await self.query(job,'gather',source['ref'],source['mode'],p.get('cursor',0),min(SCAN_PAGE_SIZE,remaining))
         self.ensure_snapshot(job)
         if not self.db.running(job['id']):return 0
         people=list({person['user_id']:person for person in page.people[:SCAN_PAGE_SIZE]}.values())
@@ -352,9 +410,18 @@ class Worker:
                 [job['id'],*ids])}
             people=[person for person in people if person['user_id'] not in known]
         check=getattr(self.gateway,'story_candidates',None)
-        candidates=await check(people) if check else {}
+        candidates={};fresh=[];hits=0
+        cached_people=cache_get_many(self.db,[person['user_id'] for person in people])
+        for person in people:
+            cached=cached_people.get(person['user_id'])
+            if cached is None:fresh.append(person)
+            else:candidates[person['user_id']]=cached;hits+=1
+        if check and fresh:
+            candidates.update(await self.query(job,'story_candidates',fresh))
         self.ensure_snapshot(job)
         if not self.db.running(job['id']):return 0
+        if hits:self.db.execute('UPDATE jobs SET cache_hits=cache_hits+? WHERE id=?',(hits,job['id']))
+        cache_negatives(self.db,[person['user_id'] for person in fresh if candidates.get(person['user_id']) is False])
         added=0;negative=0
         with self.db.connect() as c:
             for person in people:
@@ -417,11 +484,11 @@ class Worker:
             if job['kind']=='masslook' and (person.get('checked_at') or 0)>=now()-30:
                 stories=[s for s in json.loads(person['stories']) if s['expires']>now()]
             else:
-                stories=await self.gateway.stories(person)
+                stories=await self.checked_stories(job,person)
             self.ensure_snapshot(job)
             if not self.db.running(job['id']):
                 return 0
-            premium=await self.gateway.premium_for_person(person) if p.get('auto_react',False) and safety_state(self.db)['reactions_enabled'] else None
+            premium=await self.query(job,'premium_for_person',person) if p.get('auto_react',False) and safety_state(self.db)['reactions_enabled'] else None
             self.ensure_snapshot(job)
             if not self.db.running(job['id']):
                 return 0
@@ -499,6 +566,7 @@ class Worker:
                         c.execute('DELETE FROM view_attempts WHERE account_id=? AND user_id=? AND story_id=?',
                                   (account['user_id'],person['user_id'],story_id))
                     current=c.execute('SELECT status FROM jobs WHERE id=?',(job['id'],)).fetchone()
+                    decision=('disabled' if not p.get('auto_react',False) or not safety_state(self.db)['reactions_enabled'] else 'cancelled')
                     if p.get('auto_react',False) and safety_state(self.db)['reactions_enabled'] and current and current['status'] in ('running','paused'):
                         sequence_key='reaction_author_sequence:'+account['user_id']
                         c.execute('INSERT INTO runtime VALUES(?,1) ON CONFLICT(key) DO UPDATE SET value=value+1',(sequence_key,))
@@ -514,16 +582,22 @@ class Worker:
                         reserved=bool(plan) and author_used(self.db,account['user_id'],person['user_id'],include_pending=True,connection=c)
                         if plan and eligible and not already_reacted and not reserved:
                             story=max(eligible,key=lambda s:s['id'])
-                            c.execute('INSERT OR IGNORE INTO reaction_tasks(account_id,user_id,story_id,job_id,status,expires,updated_at,emoji,author_policy) VALUES(?,?,?,?,?,?,?,?,?)',
+                            inserted=c.execute('INSERT OR IGNORE INTO reaction_tasks(account_id,user_id,story_id,job_id,status,expires,updated_at,emoji,author_policy) VALUES(?,?,?,?,?,?,?,?,?)',
                                       (account['user_id'],person['user_id'],story['id'],job['id'],'pending',story['expires'],now(),*plan))
+                            decision='planned' if inserted.rowcount else 'previous_record'
                         elif already_reacted or reserved:
+                            decision='existing_reaction' if already_reacted else 'author_recent'
                             reaction_note='Этому автору уже оставлена или запланирована реакция; повтор за 24 часа пропущен.'
                         elif premium is None:
+                            decision='premium_unknown'
                             reaction_note='Статус Premium не подтверждён; реакция пропущена.'
                         elif premium is True and not plan:
+                            decision='premium_rule'
                             reaction_note='Premium: этот автор не выбран правилом каждого третьего.'
+                        else:decision='unavailable'
                         pending=bool(c.execute("SELECT 1 FROM reaction_tasks WHERE job_id=? AND user_id=? AND status='pending'",
                                                (job['id'],person['user_id'])).fetchone())
+                    reaction_decision(self.db,job['id'],decision,connection=c)
                     count=len(ids)
                     p.pop('uncertain',None)
                     if pending:
@@ -558,22 +632,19 @@ class Worker:
             return p['delay']
         person=self.db.one('SELECT * FROM people WHERE user_id=?',(task['user_id'],))
         if not safety_state(self.db)['reactions_enabled']:
-            self.db.execute("UPDATE reaction_tasks SET status='skipped',message='Автореакции отключены владельцем.',updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",
-                (now(),task['account_id'],task['user_id'],task['story_id']))
+            finish_reaction(self.db,task,'disabled','Автореакции отключены владельцем.')
             return 0
         if task['expires']<=now():
-            self.db.execute("UPDATE reaction_tasks SET status='skipped',message='История истекла.',updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",
-                            (now(),task['account_id'],task['user_id'],task['story_id']))
+            finish_reaction(self.db,task,'expired','История истекла.')
             return 0
         if author_used(self.db,task['account_id'],task['user_id'],exclude_story_id=task['story_id']):
-            self.db.execute("UPDATE reaction_tasks SET status='skipped',message='Этому автору уже отправлялась реакция за последние 24 часа.',updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",
-                            (now(),task['account_id'],task['user_id'],task['story_id']))
+            finish_reaction(self.db,task,'author_recent','Этому автору уже отправлялась реакция за последние 24 часа.')
             return 0
         pacing=pacing_budget(self.db)
         if not pacing['available']:
             self.db.update_job(job['id'],status='waiting',pause_reason='reaction_rate',next_run=pacing['next_available_at'],message=wait_message(pacing))
             return 0
-        premium=await self.gateway.premium_for_person(person) if person else None
+        premium=await self.query(job,'premium_for_person',person) if person else None
         self.ensure_snapshot(job)
         if not self.db.running(job['id']):
             return 0
@@ -582,8 +653,7 @@ class Worker:
         eligible=premium is False or (premium is True and task['author_policy'] in ('alternating','premium_third'))
         if not eligible or task['expires']<=now():
             message='История истекла.' if task['expires']<=now() else 'Статус Premium не подтверждён или автор не выбран правилом чередования.'
-            self.db.execute("UPDATE reaction_tasks SET status='skipped',message=?,updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",
-                            (message,now(),*key))
+            finish_reaction(self.db,task,'expired' if task['expires']<=now() else 'policy_changed',message)
             return 3
         budget=self.db.reaction_budget(task['account_id'])
         if not budget['remaining']:
@@ -614,13 +684,11 @@ class Worker:
         except BaseException as exc:
             known={'ReactionInvalidError','StoryIdInvalidError','StoryIdEmptyError','PeerIdInvalidError','UserPrivacyRestrictedError','ChatWriteForbiddenError','UserIsBlockedError'}
             if type(exc).__name__ in known:
-                self.db.execute("UPDATE reaction_tasks SET status='rejected',message=?,updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",
-                                ('Telegram не разрешил реакцию на эту историю.',now(),*key))
+                finish_reaction(self.db,task,'rejected','Telegram не разрешил реакцию на эту историю.',status='rejected')
                 return 3
             if job.get('_restore_generation')==getattr(self.storage,'restore_generation',0):
                 p['last_view_error']=view_diagnostic(exc,'reaction_rpc')
-                self.db.execute("UPDATE reaction_tasks SET status='uncertain',message=?,updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",
-                                ('Результат реакции не подтверждён. Повторная отправка исключена.',now(),*key))
+                finish_reaction(self.db,task,'uncertain','Результат реакции не подтверждён. Повторная отправка исключена.',status='uncertain')
                 if self.db.running(job['id']):
                     self.db.update_job(job['id'],status='waiting',payload=p,next_run=now()+p.get('delay',5),
                         message='Результат реакции не подтверждён. Пропустим её автоматически без повторной отправки.')
@@ -629,6 +697,7 @@ class Worker:
         with self.db.connect() as c:
             c.execute("UPDATE reaction_tasks SET status='done',message='',updated_at=? WHERE account_id=? AND user_id=? AND story_id=?",(now(),*key))
             c.execute('UPDATE jobs SET reacted=reacted+1,message=?,updated_at=? WHERE id=?',(f'Реакция {task["emoji"]} отправлена.',now(),job['id']))
+            reaction_decision(self.db,job['id'],'sent',connection=c)
         logging.getLogger('uvicorn.error.story_cloud').info(
             'telegram_reaction_rpc_acknowledged slot=%s',getattr(self.db,'slot',1))
         effect_succeeded(self.db,kind='reaction')

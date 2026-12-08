@@ -73,6 +73,13 @@ class DB:
                 CREATE TABLE IF NOT EXISTS login_failures (
                     ip TEXT NOT NULL, created_at INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS runtime (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS discovery_usage (
+                    account_id TEXT NOT NULL,minute INTEGER NOT NULL,attempts INTEGER NOT NULL,
+                    PRIMARY KEY(account_id,minute));
+                CREATE TABLE IF NOT EXISTS discovery_cache (
+                    account_id TEXT NOT NULL,user_id TEXT NOT NULL,stories TEXT,positive INTEGER NOT NULL,
+                    checked_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,
+                    PRIMARY KEY(account_id,user_id));
                 CREATE TABLE IF NOT EXISTS account_safety (
                     account_id TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'active',code TEXT NOT NULL DEFAULT '',
                     message TEXT NOT NULL DEFAULT '',appeal_url TEXT NOT NULL DEFAULT '',delete_at INTEGER NOT NULL DEFAULT 0,
@@ -128,7 +135,12 @@ class DB:
                 'people':{'is_premium':'INTEGER','premium_checked_at':'INTEGER','is_transient':'INTEGER NOT NULL DEFAULT 0'},
                 'jobs':{'reacted':'INTEGER NOT NULL DEFAULT 0','viewed_users':'INTEGER NOT NULL DEFAULT 0',
                         'unconfirmed':'INTEGER NOT NULL DEFAULT 0', 'pause_reason':"TEXT NOT NULL DEFAULT ''",
-                        'hidden':'INTEGER NOT NULL DEFAULT 0'},
+                        'hidden':'INTEGER NOT NULL DEFAULT 0',
+                        'query_count':'INTEGER NOT NULL DEFAULT 0','cache_hits':'INTEGER NOT NULL DEFAULT 0',
+                        'work_ms':'INTEGER NOT NULL DEFAULT 0','metrics_started_at':'INTEGER NOT NULL DEFAULT 0',
+                        'metrics_base_checked':'INTEGER NOT NULL DEFAULT 0',
+                        'report_failed':'INTEGER NOT NULL DEFAULT 0',
+                        'reaction_stats':"TEXT NOT NULL DEFAULT '{}'"},
                 'masslook_tasks':{'hidden':'INTEGER NOT NULL DEFAULT 0'},
                 'account_profile':{'about':"TEXT NOT NULL DEFAULT ''",'is_premium':'INTEGER',
                     'personal_channel_id':"TEXT NOT NULL DEFAULT ''",'personal_channel_title':"TEXT NOT NULL DEFAULT ''",
@@ -141,6 +153,8 @@ class DB:
                 for name,definition in fields.items():
                     if name not in existing:
                         c.execute('ALTER TABLE '+table+' ADD COLUMN '+name+' '+definition)
+                        if table=='jobs' and name=='report_failed':
+                            c.execute("UPDATE jobs SET report_failed=1 WHERE status='failed'")
             c.execute('CREATE INDEX IF NOT EXISTS people_transient ON people(is_transient)')
 
     @contextmanager
@@ -216,6 +230,7 @@ class DB:
         allowed = {'payload','status','collected','checked','found','viewed','viewed_users','unconfirmed','reacted','message','next_run','retries','pause_reason'}
         if not set(fields) <= allowed:
             raise ValueError('Unknown job fields')
+        if fields.get('status')=='failed':fields['report_failed']=1
         if 'payload' in fields:
             fields['payload'] = json.dumps(fields['payload'])
         fields['updated_at'] = now()

@@ -209,6 +209,9 @@ class TelegramGateway(AppealGateway):
             if recovery:
                 if not (config or self_read):raise AccountAccessError('ACCOUNT_CHECK_FAILED','Проверка восстановления допускает только чтение своего статуса.')
             elif not (config or appeal):require_active(self.db)
+            if not (recovery or config or self_read or appeal):
+                from .discovery import before_rpc
+                await before_rpc(request)
             try:return await original(sender,request,*args,**kwargs)
             except Exception as exc:
                 if not recovery:protect(self.db,account_error(exc))

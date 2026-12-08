@@ -32,6 +32,7 @@ async function harness(responder,wakeUrl='',returned=false){
  await settle();
  return {elements,timers,intervals,requests,context,frames,navigations,settle,
   async submitExisting(form){for(const handler of handlers.submit||[])await handler({target:form,preventDefault(){}});await settle();},
+  async changeField(id,value){for(const handler of handlers.change||[])await handler({target:{id,value,closest:()=>null}});await settle();},
   async retry(){const entry=[...timers.entries()].filter(([,t])=>t.delay!==6500).sort((a,b)=>a[1].due-b[1].due)[0];assert(entry,'Expected a scheduled retry');const [key,timer]=entry;timers.delete(key);clock=Math.max(clock,timer.due);await timer.fn();await settle();},
   async message(event){for(const handler of handlers['window:message']||[])await handler(event);await settle();},
   async visibility(value){document.visibilityState=value;for(const handler of handlers.visibilitychange||[])await handler();await settle();},
@@ -50,6 +51,107 @@ async function harness(responder,wakeUrl='',returned=false){
 }
 
 function normal(path){if(path.startsWith('/api/proxies?'))return json({proxies:[],total:0,selected:null});if(path==='/health')return json(healthy);if(path==='/api/auth/me')return json({csrf:'test-csrf'});if(path==='/api/state')return json(emptyState);throw new Error('Unexpected request');}
+
+function optimizedState(extra={}){
+ const account={slot:1,user_id:'90000',name:'Synthetic owner',username:'owner',created_at:1};
+ const task=(id,name,status)=>({id,name,status,filename:'groups.txt',total:2,checked:20,found:3,viewed:4,reacted:0,done:0,failed:0,cancelled:0});
+ return {...emptyState,account,accounts:[account],task_version:3,task_delete_version:1,max_file_chats:500,
+  task_bulk_version:1,chat_report_version:1,reaction_report_version:1,discovery_version:1,
+  discovery:{settings:{hour_limit:300,day_limit:1500,cache_seconds:120},hour_used:12,day_used:100,next_available_at:0},
+  reaction_reason_labels:{disabled:'Автореакции выключены',premium_rule:'Premium: не выбран правилом'},
+  masslook_tasks:[task('first','Первая задача','queued'),task('second','Вторая задача','done')],...extra};
+}
+
+test('Discovery controls save per-account budgets without exposing them on old backends',async()=>{
+ let current=optimizedState();const h=await harness((path,count,options)=>{
+  if(path==='/api/state')return json(current);
+  if(path==='/api/account/discovery'){current={...current,discovery:{...current.discovery,settings:JSON.parse(options.body)}};return json({ok:true,discovery:current.discovery});}
+  return normal(path);
+ });
+ await h.clickAction('go-jobs');assert.match(h.elements['#app'].innerHTML,/Бюджет поиска/);
+ await h.submitForm('discovery-form',{hour_limit:'50',day_limit:'200',cache_seconds:'120'});
+ const write=h.requests.find(r=>r.path==='/api/account/discovery');
+ assert.deepEqual(JSON.parse(write.options.body),{hour_limit:50,day_limit:200,cache_seconds:120});
+ assert.equal(write.options.headers['X-CSRF-Token'],'test-csrf');assert.equal(write.options.headers['X-Story-Account'],'1');
+ await h.submitForm('discovery-form',{hour_limit:'500',day_limit:'100',cache_seconds:'120'});
+ assert.equal(h.requests.filter(r=>r.path==='/api/account/discovery').length,1);
+ const old=await harness(path=>path==='/api/state'?json(optimizedState({discovery_version:undefined,task_bulk_version:undefined,chat_report_version:undefined})):normal(path));
+ await old.clickAction('go-jobs');assert.doesNotMatch(old.elements['#app'].innerHTML,/id='discovery-form'|data-action='bulk-delete'|data-action='chat-report'/);
+});
+
+test('Bulk deletion requires confirmation and sends the exact scoped selection',async()=>{
+ let current=optimizedState();const h=await harness((path,count,options)=>{
+  if(path==='/api/state')return json(current);
+  if(path==='/api/tasks/bulk'){current={...current,masslook_tasks:[]};return json({ok:true,affected:2});}
+  return normal(path);
+ });
+ await h.clickAction('go-jobs');await h.clickAction('toggle-task',{key:'task:first'});await h.clickAction('toggle-task',{key:'task:second'});
+ await h.clickAction('bulk-delete');assert.match(h.elements['#dialog'].innerHTML,/Учёт просмотров/);
+ assert(!h.requests.some(r=>r.path==='/api/tasks/bulk'));
+ await h.clickAction('confirm-bulk',{token:h.elements['#dialog'].dataset.bulkToken});
+ const write=h.requests.find(r=>r.path==='/api/tasks/bulk');
+ assert.deepEqual(JSON.parse(write.options.body),{action:'delete',items:[{kind:'task',id:'first'},{kind:'task',id:'second'}]});
+ assert.equal(write.options.headers['X-Story-Account'],'1');assert.equal(write.options.headers['X-CSRF-Token'],'test-csrf');
+ assert.doesNotMatch(h.elements['#app'].innerHTML,/Первая задача|Вторая задача/);
+});
+
+test('Task filters clear hidden selections and polling retains a valid visible selection',async()=>{
+ const h=await harness(path=>path==='/api/state'?json(optimizedState()):normal(path));
+ await h.clickAction('go-jobs');await h.clickAction('toggle-task',{key:'task:first'});await h.poll();
+ assert.equal(vm.runInContext('selectedTaskCards.size',h.context),1);
+ await h.changeField('task-status-filter','done');
+ assert.match(h.elements['#app'].innerHTML,/Вторая задача/);assert.doesNotMatch(h.elements['#app'].innerHTML,/Первая задача/);
+ assert.equal(vm.runInContext('selectedTaskCards.size',h.context),0);
+ await h.clickAction('select-visible-tasks');
+ assert.deepEqual(Array.from(vm.runInContext('selectedTaskCards',h.context)),['task:second']);
+});
+
+test('A bulk confirmation from a previous account cannot mutate the newly selected account',async()=>{
+ const first=optimizedState();const second={...first.account,slot:2,user_id:'90002',name:'Second owner'};
+ const all=[first.account,second];
+ const h=await harness((path,count,options)=>path==='/api/state'?json(options?.headers?.['X-Story-Account']==='2'?optimizedState({account:second,accounts:all,active_account:2,masslook_tasks:[]}):{...first,accounts:all}):normal(path));
+ await h.clickAction('go-jobs');await h.clickAction('toggle-task',{key:'task:first'});await h.clickAction('bulk-delete');
+ const token=h.elements['#dialog'].dataset.bulkToken;
+ await vm.runInContext('selectAccount(2)',h.context);await h.settle();
+ await h.clickAction('confirm-bulk',{token});
+ assert(!h.requests.some(r=>r.path==='/api/tasks/bulk'));
+ assert.equal(vm.runInContext('selectedTaskCards.size',h.context),0);
+});
+
+test('Reaction reasons are escaped and do not fabricate missing historical decisions',async()=>{
+ const current=optimizedState();current.masslook_tasks[0].reaction_stats={disabled:5,premium_rule:2,unrecognized:999};
+ current.reaction_reason_labels.disabled='<img src=x onerror=bad>';
+ const h=await harness(path=>path==='/api/state'?json(current):normal(path));
+ await h.clickAction('go-jobs');const html=h.elements['#app'].innerHTML;
+ assert.match(html,/&lt;img src=x/);assert.doesNotMatch(html,/<img src=x|unrecognized/);
+ assert.match(html,/Старые решения не восстанавливаются задним числом/);
+});
+
+test('Chat comparison is fetched only on demand and renders escaped per-chat metrics',async()=>{
+ const h=await harness(path=>{
+  if(path==='/api/state')return json(optimizedState());
+  if(path.startsWith('/api/reports/chats?'))return json({rows:[{ref:'@<unsafe>',runs:2,checked:100,found:10,story_percent:10,errors:0,tracked_runs:1,query_count:7,cache_hits:20,work_ms:60000}],total:1,metrics_note:'Учёт с обновления'});
+  return normal(path);
+ });
+ await h.clickAction('go-jobs');assert(!h.requests.some(r=>r.path.startsWith('/api/reports')));
+ await h.clickAction('chat-report');assert.match(h.elements['#dialog'].innerHTML,/@&lt;unsafe&gt;/);
+ assert.match(h.elements['#dialog'].innerHTML,/Поисковых запросов: 7/);assert.doesNotMatch(h.elements['#dialog'].innerHTML,/@<unsafe>/);
+ const read=h.requests.find(r=>r.path.startsWith('/api/reports'));
+ assert.equal(read.options.headers['X-Story-Account'],'1');
+});
+
+test('An older report response cannot replace a newer dialog',async()=>{
+ let release;
+ const h=await harness(path=>{
+  if(path==='/api/state')return json(optimizedState());
+  if(path.startsWith('/api/reports/chats?'))return new Promise(resolve=>release=resolve);
+  return normal(path);
+ });
+ const opening=h.clickAction('chat-report');await h.settle();
+ await h.clickAction('new-task');assert.match(h.elements['#dialog'].innerHTML,/masslook-task-form/);
+ release(json({rows:[],total:0,metrics_note:'old report'}));await opening;
+ assert.match(h.elements['#dialog'].innerHTML,/masslook-task-form/);assert.doesNotMatch(h.elements['#dialog'].innerHTML,/old report/);
+});
 function noPreview(h){assert.doesNotMatch(h.elements['#app'].innerHTML,/Предпросмотр интерфейса|Сервер Telegram ещё не запущен/);assert.equal(h.elements['#dialog'].open,false);}
 test('An older backend cannot expose multiaccount controls or modify the wrong account',async()=>{
  const h=await harness(path=>path==='/api/state'?json({...emptyState,max_accounts:undefined,accounts:undefined}):normal(path),'https://our-app.onrender.com/wake');

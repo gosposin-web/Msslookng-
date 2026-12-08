@@ -44,7 +44,9 @@ from .diagnostics import import_diagnostic, public_view_error
 from .chat_files import MAX_CHAT_FILE, MAX_FILE_CHATS, ChatFileError, parse_chat_file
 from .source_store import SourceStoreError, add_source as store_source, import_sources, control_import, start_scan
 from .masslook_tasks import create_task, list_tasks, task_chats, control_task
-from .task_deletion import hide_task, hide_job
+from .task_deletion import hide_task, hide_job, bulk_control
+from .discovery import state as discovery_state, save_settings as save_discovery_settings
+from .task_reports import reaction_stats, REACTION_REASONS, chat_report, report_csv
 from .people_imports import (MAX_PEOPLE_FILE, PeopleImportError, PeopleList,
                              normalize_person, parse_people_file, queue_people)
 from .proxies import ProxyStoreError
@@ -150,6 +152,25 @@ class WorkScheduleInput(BaseModel):
     mode: Literal['always','intervals']
     timezone: str = Field(min_length=1,max_length=64)
     intervals: list[dict[str,str]] = Field(default_factory=list,max_length=8)
+
+
+class DiscoveryInput(BaseModel):
+    model_config = {'extra': 'forbid'}
+    hour_limit: int = Field(ge=1,le=3000,strict=True)
+    day_limit: int = Field(ge=1,le=10000,strict=True)
+    cache_seconds: int = Field(ge=0,le=600,strict=True)
+
+
+class TaskTarget(BaseModel):
+    model_config = {'extra': 'forbid'}
+    kind: Literal['task','job']
+    id: str = Field(min_length=1,max_length=128)
+
+
+class BulkTaskInput(BaseModel):
+    model_config = {'extra': 'forbid'}
+    action: Literal['pause','delete']
+    items: list[TaskTarget] = Field(min_length=1,max_length=100)
 
 
 class ProxyAssignmentInput(BaseModel):
@@ -378,6 +399,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
             p=json.loads(row['payload'])
             item = db.public_job(row)|{'total':len(p.get('user_ids',[])) if row['kind']=='view' else row['collected'],
                                        'phase':p.get('phase','gather')}
+            item['reaction_stats']=reaction_stats(row['reaction_stats'])
             if row['kind']=='masslook':item.update(batch_size=1,batch_pending=max(0,len(p.get('user_ids',[]))-p.get('position',0)))
             if row['kind'] in ('masslook','view'):item['last_view_error']=public_view_error(p.get('last_view_error'))
             if row['kind']=='people_import':
@@ -416,6 +438,9 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 'job_counts':job_counts,'job_total':sum(job_counts.values()),'source_imports':imports,'queue_pause':queue_pause,
                 'masslook_tasks':list_tasks(db),
                 'max_file_chats':MAX_FILE_CHATS,'task_delete_version':1,
+                'discovery_version':1,'discovery':discovery_state(db),
+                'task_bulk_version':1,'chat_report_version':1,'reaction_report_version':1,
+                'reaction_reason_labels':REACTION_REASONS,
                 'stats':{'people':counts['people'],'active':counts['active'],'views_24h':budget['confirmed']},
                 'view_budget':budget,'reaction_limit_24h':REACTION_LIMIT_24H,'reaction_policy_version':REACTION_POLICY_VERSION,
                 'reaction_pacing_version':1,'reaction_pacing':pacing_budget(db),
@@ -659,6 +684,23 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
         except SnapshotError as exc:raise HTTPException(503,str(exc)) from None
         except Exception as exc:return error_response(exc)
 
+    @app.post('/api/account/discovery')
+    async def account_discovery(body: DiscoveryInput,login=Depends(authenticated)):
+        need_account()
+        # Settings are local writes. The next RPC rechecks them under its own
+        # durable reservation, so a long scan need not lock out the phone UI.
+        try:
+            if storage:await storage.flush()
+            generation=getattr(storage,'restore_generation',0)
+            result=save_discovery_settings(db,body.model_dump())
+            if storage:
+                await storage.flush()
+                if not storage.ready or generation!=storage.restore_generation:
+                    raise SnapshotError('Хранилище восстановлено во время сохранения. Повторите действие.')
+            return {'ok':True,'discovery':result}
+        except ValueError as exc:raise HTTPException(422,str(exc)) from None
+        except SnapshotError as exc:raise HTTPException(503,str(exc)) from None
+
     @app.post('/api/account/profile/name')
     async def profile_name(body: NameInput,login=Depends(authenticated)):
         return await profile_action(lambda:gateway.change_name(body.first_name,body.last_name),mutation=True)
@@ -763,6 +805,8 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 c.execute('DELETE FROM reaction_send_attempts')
                 c.execute('DELETE FROM account_safety')
                 c.execute('DELETE FROM account_appeals')
+                c.execute('DELETE FROM discovery_usage')
+                c.execute('DELETE FROM discovery_cache')
                 c.execute('DELETE FROM channel_requests')
                 c.execute('DELETE FROM channels')
                 c.execute('DELETE FROM jobs WHERE id IN (SELECT job_id FROM masslook_task_jobs)')
@@ -886,6 +930,32 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
     @app.delete('/api/jobs/{job_id}')
     async def remove_job(job_id: str,login=Depends(authenticated)):
         return await remove_task_card(job_id,group=False)
+
+    @app.post('/api/tasks/bulk')
+    async def bulk_tasks(body: BulkTaskInput,login=Depends(authenticated)):
+        try:
+            if storage:await storage.flush()
+            generation=getattr(storage,'restore_generation',0)
+            result=bulk_control(db,[item.model_dump() for item in body.items],body.action)
+            if storage:
+                await storage.flush()
+                if not storage.ready or generation!=storage.restore_generation:
+                    raise SnapshotError('Хранилище восстановлено во время группового действия. Обновите список и повторите.')
+            return result
+        except SourceStoreError as exc:raise HTTPException(exc.status,str(exc)) from None
+        except SnapshotError as exc:raise HTTPException(503,str(exc)) from None
+
+    @app.get('/api/reports/chats')
+    def report_chats(sort: str='yield',offset: int=0,limit: int=25,login=Depends(authenticated)):
+        try:return chat_report(db,sort=sort,offset=offset,limit=limit)
+        except ValueError as exc:raise HTTPException(422,str(exc)) from None
+
+    @app.get('/api/reports/chats.csv')
+    def export_chat_report(sort: str='yield',login=Depends(authenticated)):
+        try:data=report_csv(db,sort=sort)
+        except ValueError as exc:raise HTTPException(422,str(exc)) from None
+        return Response(data,media_type='text/csv; charset=utf-8',
+                        headers={'Content-Disposition':'attachment; filename="zavod-chat-report.csv"'})
 
     @app.post('/api/people')
     def add_person(body: PersonInput,login=Depends(authenticated)):
