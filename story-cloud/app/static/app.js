@@ -28,7 +28,7 @@ const esc=v=>String(v??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replac
 const number=v=>new Intl.NumberFormat('ru-RU').format(v||0);
 const date=v=>v?new Intl.DateTimeFormat('ru-RU',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}).format(v*1000):'—';
 const initials=n=>String(n||'?').split(' ').filter(Boolean).slice(0,2).map(x=>x[0]).join('').toUpperCase();
-const labels={overview:'Главная',sources:'Чаты',audience:'Люди',jobs:'Задания',channels:'Каналы',account:'Аккаунты'};
+const labels={overview:'Дашборд',sources:'Чаты',audience:'Люди',jobs:'Задания',channels:'Каналы',account:'Аккаунты'};
 const navIcons={overview:'dashboard',sources:'chat',audience:'people',jobs:'jobs',channels:'chat',account:'account'};
 const statuses={queued:'В очереди',running:'Выполняется',waiting:'Ожидание',paused:'На паузе',done:'Завершено',failed:'Ошибка',cancelled:'Остановлено'};
 let state={account:null,sources:[],jobs:[],events:[],stats:{people:0,active:0,views_24h:0},view_limit_24h:200,cooldown_until:0};
@@ -39,10 +39,12 @@ let toastTimer;
 let profileLoading=false,profileBusy=false,avatarPreview='',accountPane='profile';
 let jobsShown=40,taskDetailsRequest=0;
 let selectedTaskCards=new Set(),taskFilter='all',pendingBulk=null,chatReportRequest=0;
+let dashboardMode='all',dashboardData=null,dashboardTasks=null,dashboardTaskKey='',dashboardTaskData=null;
+let dashboardLoading=false,dashboardError='',dashboardRequest=0,dashboardUpdated=0,dashboardNextRead=0,dashboardRetryAt=0,dashboardHour=23,dashboardOffset=0,dashboardSearch='';
 let proxyData={rows:[],total:0,loaded:false},proxyRequest=0;
 const readCache=new Map();
 let readGeneration=0;
-function invalidateReads(){readCache.clear();readGeneration++;}
+function invalidateReads(){readCache.clear();readGeneration++;dashboardNextRead=0;}
 let accountSlot=1,accountEpoch=0,accountWrites=0,peopleRequest=0;
 try{const saved=window.localStorage?.getItem('zavod.active_account');if(/^(?:[1-9]|1[0-5])$/.test(saved||''))accountSlot=Number(saved);}catch{}
 function connectedAccounts(){return Array.isArray(state.accounts)?state.accounts:(state.account?[{...state.account,slot:accountSlot}]:[]);}
@@ -54,7 +56,7 @@ async function selectAccount(value){
  if(accountWrites||profileBusy){toast('Дождитесь завершения сохранения.');return;}
  if(next===accountSlot){await go('account');return;}
  const accounts=connectedAccounts();if(!accounts.some(a=>Number(a.slot)===next)){page='account';accountPane='profile';}
- accountSlot=next;accountEpoch++;peopleRequest++;proxyRequest++;proxyData={rows:[],total:0,loaded:false};clearTimeout(searchTimer);
+ accountSlot=next;accountEpoch++;peopleRequest++;proxyRequest++;proxyData={rows:[],total:0,loaded:false};clearTimeout(searchTimer);resetDashboard();
  invalidateReads();selectedTaskCards.clear();taskFilter='all';pendingBulk=null;chatReportRequest++;
  if(dialog.open&&dialog.dataset.login!=='true')dialog.close();
  try{window.localStorage?.setItem('zavod.active_account',String(next));}catch{}
@@ -69,7 +71,7 @@ function toast(message){if(!message)return;const el=document.querySelector('#toa
 function online(){if(server&&authenticated)return true;toast(server?'Войдите в панель.':'Сервер Telegram ещё не запущен. Сейчас доступен просмотр интерфейса.');return false;}
 async function api(path,options={}){
  const slot=accountSlot,epoch=accountEpoch,writing=!!options.method&&!['GET','HEAD','OPTIONS'].includes(options.method);
- const cacheable=(!options.method||options.method==='GET')&&(path==='/api/state'||path==='/api/people'||path.startsWith('/api/people?'));
+ const cacheable=(!options.method||options.method==='GET')&&(path==='/api/state'||path==='/api/people'||path.startsWith('/api/people?')||path==='/api/dashboard'||path.startsWith('/api/dashboard?')||path.startsWith('/api/dashboard/'));
  const cacheKey=slot+':'+path,generation=readGeneration,cached=cacheable?readCache.get(cacheKey):null;
  const headers={Accept:'application/json',...options.headers,'X-Story-Account':String(slot)};
  if(cached)headers['If-None-Match']=cached.etag;
@@ -94,7 +96,7 @@ async function api(path,options={}){
   return data;
  }finally{if(writing){accountWrites--;lockAccountPicker();}}
 }
-function nav(mobile=false){return Object.entries(labels).filter(([key])=>!mobile||key!=='overview').map(([key,label])=>`<button type='button' class='${mobile?'':'nav-btn '}${page===key?'active':''}' data-tab='${key}' ${page===key?"aria-current='page'":''}>${icon(navIcons[key])}<span>${label}</span>${!mobile&&key==='audience'&&state.stats.people?`<span class='nav-count'>${number(state.stats.people)}</span>`:''}</button>`).join('');}
+function nav(mobile=false){const compact={overview:'Обзор',jobs:'Задачи',account:'Акк.'};return Object.entries(labels).filter(([key])=>!mobile||key!=='overview'||dashboardFeatures()).map(([key,label])=>`<button type='button' class='${mobile?'':'nav-btn '}${page===key?'active':''}' data-tab='${key}' aria-label='${label}' ${page===key?"aria-current='page'":''}>${icon(navIcons[key])}<span>${mobile&&dashboardFeatures()?(compact[key]||label):label}</span>${!mobile&&key==='audience'&&state.stats.people?`<span class='nav-count'>${number(state.stats.people)}</span>`:''}</button>`).join('');}
 function title(eyebrow,heading,sub,button=''){return `<div class='page-header'><div><div class='eyebrow'>${eyebrow}</div><h1>${heading}</h1><p class='subtitle'>${sub}</p></div>${button}</div>`;}
 function empty(type,heading,body,button=''){return `<div class='empty-state'><div class='empty-icon'>${icon(type)}</div><h3>${heading}</h3><p>${body}</p>${button}</div>`;}
 const button=(action,label,type='primary',extra='',symbol='')=>`<button type='button' class='btn ${type}' data-action='${action}' ${extra}>${symbol?icon(symbol):''}${label}</button>`;
@@ -134,11 +136,88 @@ function queuePauseBanner(){
 }
 function render(){
  const opened=new Set([...document.querySelectorAll('details[data-keep][open]')].map(el=>el.dataset.keep));
- app.innerHTML=`<div class='app-shell'><aside class='sidebar'><a class='brand' href='#' data-tab='overview'><img src='/assets/icon.svg' alt=''><div class='brand-name'>ZAVOD <small>1.0</small></div></a><nav class='nav-list' aria-label='Основная навигация'>${nav()}</nav><div class='account-mini'><div class='avatar'>${state.account?esc(initials(state.account.name)):icon('account')}</div><div><strong>${state.account?esc(state.account.name):'Аккаунт '+accountSlot}</strong><small>${state.account?'Подключён':'Не подключён'}</small></div></div></aside><div class='workspace'><header class='topbar'><a class='mobile-brand' href='#' data-tab='overview'><img src='/assets/icon.svg' alt=''>ZAVOD <span>1.0</span></a><div class='breadcrumb'>${labels[page]}</div><div class='topbar-actions'>${accountPicker()}<button type='button' class='icon-btn' data-action='help' aria-label='Помощь'>${icon('info')}</button></div></header><main class='content'>${!server?`<div class='banner'>${icon('info')}<span><b>Предпросмотр интерфейса.</b> Сервер Telegram ещё не запущен. Импорт и задания станут доступны после запуска.</span></div>`:''}${state.storage_error?`<div class='banner error-banner'>${icon('info')}<span>${esc(state.storage_error)}</span></div>`:''}${state.cooldown_until>Date.now()/1000?`<div class='banner'>${icon('clock')}<span>Для аккаунта ${accountSlot} Telegram запросил паузу до ${esc(date(state.cooldown_until))}. Продолжим автоматически.</span></div>`:''}${safetyBanner()}${queuePauseBanner()}<div id='page-content'>${({overview:overview,sources:sourcesPage,audience:audiencePage,jobs:jobsPage,channels:channelsPage,account:accountPage}[page])()}</div></main></div><nav class='mobile-nav' aria-label='Навигация с телефона'>${nav(true)}</nav></div>`;
+ app.innerHTML=`<div class='app-shell'><aside class='sidebar'><a class='brand' href='#' data-tab='overview'><img src='/assets/icon.svg' alt=''><div class='brand-name'>ZAVOD <small>1.0</small></div></a><nav class='nav-list' aria-label='Основная навигация'>${nav()}</nav><div class='account-mini'><div class='avatar'>${state.account?esc(initials(state.account.name)):icon('account')}</div><div><strong>${state.account?esc(state.account.name):'Аккаунт '+accountSlot}</strong><small>${state.account?'Подключён':'Не подключён'}</small></div></div></aside><div class='workspace'><header class='topbar'><a class='mobile-brand' href='#' data-tab='overview'><img src='/assets/icon.svg' alt=''>ZAVOD <span>1.0</span></a><div class='breadcrumb'>${labels[page]}</div><div class='topbar-actions'>${accountPicker()}<button type='button' class='icon-btn' data-action='help' aria-label='Помощь'>${icon('info')}</button></div></header><main class='content'>${!server?`<div class='banner'>${icon('info')}<span><b>Предпросмотр интерфейса.</b> Сервер Telegram ещё не запущен. Импорт и задания станут доступны после запуска.</span></div>`:''}${state.storage_error?`<div class='banner error-banner'>${icon('info')}<span>${esc(state.storage_error)}</span></div>`:''}${state.cooldown_until>Date.now()/1000?`<div class='banner'>${icon('clock')}<span>Для аккаунта ${accountSlot} Telegram запросил паузу до ${esc(date(state.cooldown_until))}. Продолжим автоматически.</span></div>`:''}${safetyBanner()}${queuePauseBanner()}<div id='page-content'>${({overview:overview,sources:sourcesPage,audience:audiencePage,jobs:jobsPage,channels:channelsPage,account:accountPage}[page])()}</div></main></div><nav class='mobile-nav${dashboardFeatures()?' dashboard-enabled':''}' aria-label='Навигация с телефона'>${nav(true)}</nav></div>`;
  document.querySelectorAll('details[data-keep]').forEach(el=>{if(opened.has(el.dataset.keep))el.open=true;});
  if(page==='audience')renderPeople();lockAccountPicker();
 }
-function overview(){if(taskFeatures())return taskOverview();
+function dashboardFeatures(){return state.dashboard_version===1;}
+function resetDashboard(){dashboardRequest++;dashboardData=null;dashboardTasks=null;dashboardTaskData=null;dashboardTaskKey='';dashboardLoading=false;dashboardError='';dashboardUpdated=0;dashboardNextRead=0;dashboardRetryAt=0;dashboardOffset=0;dashboardSearch='';dashboardHour=23;}
+const dashboardDate=v=>v?new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Moscow',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}).format(v*1000):'—';
+const dashboardTime=v=>new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Moscow',hour:'2-digit',minute:'2-digit'}).format(v*1000);
+const dashboardStatuses={...statuses,restricted:'Ограничен',idle:'Нет активных заданий'};
+function dashboardMetrics(items){return `<div class='dashboard-metrics'>${items.map(([label,value,note])=>`<section class='metric'><span>${label}</span><strong>${number(value)}</strong><small>${note}</small></section>`).join('')}</div>`;}
+function dashboardQueue(counts={}){return `<div class='dashboard-queue'>${['running','queued','waiting','paused','done','failed','cancelled'].filter(k=>counts[k]).map(k=>`<span><b>${number(counts[k])}</b> ${dashboardStatuses[k].toLowerCase()}</span>`).join('')||'<span>Активных заданий нет</span>'}</div>`;}
+function dashboardChart(rows=[]){
+ if(rows.length!==24)return '';
+ const maximum=Math.max(1,...rows.map(r=>Math.max(r.views||0,r.reactions||0))),selectedHour=rows[dashboardHour]||rows[23];
+ return `<section class='card dashboard-chart'><div class='section-top'><h2>Активность за 24 часа</h2><span class='dashboard-legend'><span class='chart-view'>Просмотры</span><span class='chart-reaction'>Реакции</span></span></div><p class='field-hint'>Один столбец — один час. Время московское.</p><div class='dashboard-bars' role='img' aria-label='Почасовые просмотры и реакции. Точные значения доступны в списке под графиком.'>${rows.map((r,i)=>`<div class='dashboard-bar-pair ${i===dashboardHour?'selected':''}' title='${esc(dashboardTime(r.start))}–${esc(dashboardTime(r.end))}: ${number(r.views)} просмотров, ${number(r.reactions)} реакций'><span class='chart-view' style='--bar-height:${Math.round(100*(r.views||0)/maximum)}%'></span><span class='chart-reaction' style='--bar-height:${Math.round(100*(r.reactions||0)/maximum)}%'></span></div>`).join('')}</div><div class='dashboard-axis' aria-hidden='true'><span>${esc(dashboardTime(rows[0].start))}</span><span>${esc(dashboardTime(rows[12].start))}</span><span>${esc(dashboardTime(rows[23].end))}</span></div><div class='dashboard-hour-detail'><label class='field'><span>Выбрать час</span><select id='dashboard-hour'>${rows.map((r,i)=>`<option value='${i}' ${i===dashboardHour?'selected':''}>${esc(dashboardTime(r.start))}–${esc(dashboardTime(r.end))}</option>`).join('')}</select></label><p aria-live='polite'><b>${number(selectedHour.views)}</b> просмотров · <b>${number(selectedHour.reactions)}</b> реакций</p></div></section>`;
+}
+function dashboardAccountCard(row){
+ const s=row.stats||{},v=row.view_budget||{},r=row.reaction_budget||{},d=row.discovery||{};
+ const waits={manual:'Ручная пауза',account:'Ограничение аккаунта',daily_limit:'Суточный лимит',view_limit:'Суточный лимит просмотров',reaction_limit:'Лимит реакций',flood_wait:'Ожидание Telegram',schedule:'Вне рабочего расписания',discovery_budget:'Бюджет поиска',uncertain:'Неподтверждённое действие'};
+ const messages=[];
+ if(row.safety?.blocked)messages.push(row.safety.message||'Действия аккаунта приостановлены.');
+ if(row.cooldown_until>(dashboardData?.as_of||0))messages.push('Telegram запросил паузу до '+dashboardDate(row.cooldown_until)+'.');
+ if(row.schedule?.allowed===false)messages.push('Вне расписания. Следующий запуск: '+dashboardDate(row.schedule.next_open_at)+'.');
+ if(d.next_available_at)messages.push('Бюджет поиска восстановится после '+dashboardDate(d.next_available_at)+'.');
+ return `<article class='card dashboard-account'><div class='dashboard-account-heading'><div><h3>${esc(row.account?.name||'Аккаунт')} <small>№${number(row.slot)}</small></h3><p>${row.account?.username?'@'+esc(row.account.username):'Без юзернейма'}</p></div><span class='tag ${['running','queued','waiting','paused'].includes(row.status)?row.status:row.status==='restricted'?'failed':'done'}'>${esc(dashboardStatuses[row.status]||'Нет данных')}</span></div><dl class='dashboard-account-stats'><div><dt>Историй</dt><dd>${number(s.views)}</dd></div><div><dt>Авторов</dt><dd>${number(s.authors)}</dd></div><div><dt>Реакций</dt><dd>${number(s.reactions)}</dd></div><div><dt>Без подтверждения</dt><dd>${number(s.unconfirmed_stories)}</dd></div></dl>${messages.length?`<p class='dashboard-account-note'>${messages.map(esc).join('<br>')}</p>`:''}${dashboardQueue(row.tasks)}<details data-keep='dashboard-account-${number(row.slot)}'><summary>Лимиты и ожидание</summary><p>Просмотры: <b>${number(v.used)} / ${number(v.limit)}</b>, осталось ${number(v.remaining)}. Подтверждено ${number(v.confirmed)}, без подтверждения ${number(v.unconfirmed)}.${v.next_available_at?' Следующее место освободится после '+esc(dashboardDate(v.next_available_at))+'.':''}</p><p>Реакции: <b>${number(r.used)} / ${number(r.limit)}</b>, осталось ${number(r.remaining)}. Неподтверждённых реакций: ${number(s.unconfirmed_reactions)}.</p><p>Поисковые запросы: ${number(d.hour_used)} / ${number(d.settings?.hour_limit)} за час; ${number(d.day_used)} / ${number(d.settings?.day_limit)} за сутки.</p><p>Автореакции ${row.safety?.reactions_enabled?'включены':'выключены'}.</p>${(row.waits||[]).map(w=>`<p>${esc(waits[w.pause_reason]||'Ожидание задания')}: ${number(w.steps)} этапов${w.next_run?', продолжение после '+esc(dashboardDate(w.next_run)):''}.</p>`).join('')}<p class='muted'>В лимите учитываются и неподтверждённые попытки. Карточки заданий и этапы внутри файлов считаются отдельно.</p></details>${button('dashboard-account','Открыть аккаунт','light small',`data-slot='${number(row.slot)}'`)}</article>`;
+}
+function dashboardTaskPicker(){
+ const tasks=dashboardTasks?.tasks||[],selectedTask=dashboardTaskData?.task;
+ const extra=selectedTask&&!tasks.some(t=>t.kind+':'+t.id===dashboardTaskKey)?`<option value='${esc(dashboardTaskKey)}' selected>${esc(selectedTask.name)}</option>`:'';
+ return `<section class='card dashboard-task-picker'><div class='section-top'><h2>Задания аккаунта ${accountSlot}</h2><button class='text-btn' type='button' data-tab='jobs'>Управление заданиями</button></div><form id='dashboard-task-search-form' class='dashboard-search'><label class='field'><span>Найти задание</span><input name='search' value='${esc(dashboardSearch)}' maxlength='80' placeholder='Название или файл' autocomplete='off'></label><button class='btn light' type='submit'>Найти</button></form><label class='field'><span>Задание</span><select id='dashboard-task-picker' ${tasks.length||extra?'':'disabled'}><option value=''>Выберите задание</option>${extra}${tasks.map(t=>`<option value='${esc(t.kind+':'+t.id)}' ${dashboardTaskKey===t.kind+':'+t.id?'selected':''}>${esc(t.name)}${t.filename?' · '+esc(t.filename):''}</option>`).join('')}</select></label>${dashboardTasks?`<div class='dashboard-task-pagination'><span>Найдено: ${number(dashboardTasks.total)}${dashboardTasks.total?' · '+number(dashboardTasks.offset+1)+'–'+number(dashboardTasks.offset+tasks.length):''}</span>${button('dashboard-tasks-prev','Назад','light small',dashboardOffset===0?'disabled':'')}${button('dashboard-tasks-next','Далее','light small',dashboardOffset+dashboardTasks.limit>=dashboardTasks.total?'disabled':'')}</div>`:''}<p class='field-hint'>Здесь видны задания выбранного сверху аккаунта. Удалённые карточки скрыты; история аккаунта сохранена.</p></section>`;
+}
+function dashboardTaskReport(){
+ const data=dashboardTaskData;if(!data)return dashboardLoading?'':`<section class='card'>${empty('jobs','Выберите задание','Статистика появится после выбора задания из списка.')}</section>`;
+ const t=data.totals||{},item=data.task||{},current=data.current||{},percent=data.total_steps?Math.min(100,Math.round(data.finished_steps/data.total_steps*100)):0;
+ return `<section class='card dashboard-task-heading'><div class='section-top'><h2>${esc(item.name)}</h2><span class='tag ${esc(item.status)}'>${esc(dashboardStatuses[item.status]||'Нет данных')}</span></div><p>За всё время задания · создано ${esc(dashboardDate(item.created_at))} МСК</p><div class='progress-track' role='progressbar' aria-label='Завершённые этапы задания' aria-valuemin='0' aria-valuemax='100' aria-valuenow='${percent}'><div class='progress-fill' style='width:${percent}%'></div></div><p>Этапов завершено: <b>${number(data.finished_steps)} / ${number(data.total_steps)}</b> · с ошибками: ${number(data.failed_runs)}</p>${current.message?`<p class='dashboard-account-note'>${esc(current.message)}</p>`:''}${current.next_run>Date.now()/1000?`<p>Продолжение после ${esc(dashboardDate(current.next_run))} МСК.</p>`:''}${dashboardQueue(data.steps)}</section>`+dashboardMetrics([['Проверок людей',t.checked,'Повторные проверки в разных чатах учитываются'],['Авторы с историями',t.found,'Находки по чатам, возможны повторы'],['Просмотрено историй',t.viewed,'Подтверждённые просмотры'],['Отправлено реакций',t.reacted,'Подтверждённые реакции']])+`<section class='card dashboard-task-details'><h2>Результаты и нагрузка</h2><dl class='dashboard-detail-list'><div><dt>Попыток без подтверждения</dt><dd>${number(t.unconfirmed)}</dd></div><div><dt>Поисковых запросов</dt><dd>${number(t.query_count)}</dd></div><div><dt>Проверок из кэша</dt><dd>${number(t.cache_hits)}</dd></div><div><dt>Время работы</dt><dd>${number(Math.round((t.work_ms||0)/60000))} мин.</dd></div><div><dt>Проверок за минуту работы</dt><dd>${t.checks_per_minute==null?'Нет данных':number(t.checks_per_minute)}</dd></div></dl><p class='field-hint'>Учёт нагрузки есть для ${number(t.tracked_steps)} из ${number(data.total_steps)} этапов. ${esc(data.metrics_note)}</p>${reactionReport(data.reaction_stats,'dashboard:'+dashboardTaskKey)}</section>`;
+}
+function dashboardPage(){
+ const taskMode=dashboardMode==='task',data=dashboardData;
+ const heading=title('ZAVOD 1.0','Дашборд',taskMode?'Статистика выбранного задания за всё время.':'Подтверждённая активность за последние 24 часа.',button('dashboard-refresh',dashboardLoading?'Обновляем…':'Обновить','light',dashboardLoading?'disabled':'','refresh'));
+ const modes=`<div class='dashboard-modes' role='group' aria-label='Сводка статистики'>${[['all','Все аккаунты'],['account','Аккаунт '+accountSlot],['task','Задание']].map(([mode,label])=>`<button type='button' class='btn ${dashboardMode===mode?'primary':'light'}' data-action='dashboard-mode' data-mode='${mode}' aria-pressed='${dashboardMode===mode}'>${label}</button>`).join('')}</div><p class='dashboard-updated' aria-live='polite'>${dashboardUpdated?'Обновлено '+esc(dashboardDate((taskMode?dashboardTaskData?.as_of:data?.as_of)||dashboardUpdated/1000))+' МСК · автоматически раз в 30 секунд при открытом дашборде.':dashboardLoading?'Загружаем сохранённую статистику…':'Нет загруженной статистики.'}</p>`;
+ const error=dashboardError?`<div class='banner error-banner' role='alert'><span>${esc(dashboardError)}${data||dashboardTaskData?' Показаны предыдущие данные.':''}</span></div>`:'';
+ if(taskMode)return heading+modes+error+dashboardTaskPicker()+dashboardTaskReport();
+ if(!data)return heading+modes+error+`<section class='card'>${empty('dashboard',dashboardLoading?'Загружаем статистику':'Статистика недоступна',dashboardLoading?'Читаем журнал просмотров и реакций.':'Нажмите «Обновить», чтобы повторить загрузку.')}</section>`;
+ const t=data.totals||{};
+ return heading+modes+error+dashboardMetrics([['Просмотрено историй',t.views,'Подтверждённые просмотры за 24 часа'],['Уникальных авторов',t.authors,dashboardMode==='all'?'Без повторов между аккаунтами':'С подтверждёнными просмотрами'],['Отправлено реакций',t.reactions,'Подтверждённые реакции за 24 часа'],['Историй без подтверждения',t.unconfirmed_stories,'В общий счётчик просмотров не входят']])+`<p class='field-hint'>У одного автора бывает несколько историй. Неопределённые попытки занимают лимит, пока не истечёт 24 часа.${t.unconfirmed_reactions?' Реакций без подтверждения: '+number(t.unconfirmed_reactions)+'.':''}</p>`+dashboardChart(data.series)+`<section class='dashboard-accounts'><div class='section-top'><h2>${dashboardMode==='all'?'Аккаунты':'Текущий аккаунт'} <span class='muted'>${number(data.accounts.length)}</span></h2></div>${data.accounts.length?`<div class='dashboard-account-grid'>${data.accounts.map(dashboardAccountCard).join('')}</div>`:`<section class='card'>${empty('account','Аккаунт не подключён','Подключите аккаунт, чтобы отслеживать его работу.',button('go-account','Аккаунты','primary'))}</section>`}</section>${data.future_records?`<p class='notice warning'>Найдены записи с будущим временем: ${number(data.future_records)}. Они исключены из графика, но сохранены в расчёте лимитов. Проверьте время сервера.</p>`:''}`;
+}
+async function loadDashboard(force=false){
+ if(!dashboardFeatures()||!server||!authenticated||page!=='overview')return;
+ if(Date.now()<dashboardRetryAt||(!force&&(dashboardLoading||Date.now()<dashboardNextRead)))return;
+ const request=++dashboardRequest,epoch=accountEpoch,slot=accountSlot,mode=dashboardMode;
+ dashboardLoading=true;dashboardError='';dashboardNextRead=Date.now()+30000;render();
+ const current=()=>request===dashboardRequest&&epoch===accountEpoch&&mode===dashboardMode;
+ try{
+  if(mode==='task'){
+   const q=new URLSearchParams({offset:String(dashboardOffset),search:dashboardSearch});
+   const choices=await api('/api/dashboard/tasks?'+q);if(!current())return;
+   if(choices.active_account!==slot||!Array.isArray(choices.tasks))throw new Error('Список заданий не соответствует выбранному аккаунту.');
+   dashboardTasks=choices;
+   if(!dashboardTaskKey&&choices.tasks.length)dashboardTaskKey=choices.tasks[0].kind+':'+choices.tasks[0].id;
+   if(dashboardTaskKey){
+    const [kind,...parts]=dashboardTaskKey.split(':'),identifier=parts.join(':');
+    const report=await api('/api/dashboard/tasks/'+encodeURIComponent(kind)+'/'+encodeURIComponent(identifier));if(!current())return;
+    if(report.active_account!==slot||report.period!=='lifetime')throw new Error('Статистика задания не соответствует выбранному аккаунту.');
+    dashboardTaskData=report;
+   }else dashboardTaskData=null;
+  }else{
+   const result=await api('/api/dashboard?scope='+mode);if(!current())return;
+   if(result.version!==1||result.active_account!==slot||result.scope!==mode||!Array.isArray(result.accounts))throw new Error('Сервер вернул неполную статистику.');
+   dashboardData=result;
+  }
+  if(current())dashboardUpdated=Date.now();
+ }catch(err){
+  if(!current())return;
+  if(err.code!=='ACCOUNT_CHANGED'&&err.code!=='READ_SUPERSEDED'){
+   dashboardError=err.message||'Не удалось загрузить статистику.';
+   if(err.status===429)dashboardRetryAt=Date.now()+Math.max(30000,err.retryAfter||30000);
+   if(mode==='task'&&err.status===404){dashboardTaskData=null;dashboardTaskKey='';}
+  }
+ }finally{if(current()){dashboardLoading=false;if(page==='overview')render();}}
+}
+async function setDashboardMode(mode){if(!['all','account','task'].includes(mode)||!dashboardFeatures())return;dashboardMode=mode;dashboardRequest++;dashboardData=null;dashboardTaskData=null;dashboardLoading=false;dashboardUpdated=0;dashboardNextRead=0;dashboardError='';await loadDashboard(true);}
+function overview(){if(dashboardFeatures())return dashboardPage();if(taskFeatures())return taskOverview();
  return title('ZAVOD 1.0','Всё под контролем',state.account?esc(state.account.name)+' · аккаунт '+accountSlot:'Подключите аккаунт, чтобы начать.',button('refresh','Обновить','light','','refresh'))+`<div class='metrics'><section class='metric'><span>Сохранено пользователей</span><strong>${number(state.stats.people)}</strong></section><section class='metric'><span>С историями</span><strong>${number(state.stats.active)}</strong></section><section class='metric'><span>Просмотров за 24 ч</span><strong>${number(state.stats.views_24h)}<small> / ${state.view_limit_24h}</small></strong></section></div><div class='quick-actions'>${button('go-sources','Чаты','light','','chat')}${button('go-audience','Пользователи','light','','people')}${button('go-account',state.account?'Настройки аккаунта':'Подключить аккаунт','primary','','account')}</div><p class='policy-note'>Автор с Premium — просмотр. Без Premium — просмотр и 👍. Если статус определить не удалось, только просмотр.</p><section class='card'><div class='section-top'><h2>Последние задания</h2><button type='button' class='text-btn' data-tab='jobs'>Все задания</button></div>${state.jobs.length?state.jobs.slice(0,3).map(jobCard).join(''):empty('jobs','Заданий пока нет','Добавьте чаты или пользователей и найдите активные истории.')}</section>`;
 }
 function sourceCard(s){
@@ -439,9 +518,9 @@ function importChats(){showDialog(dialogTitle('Чаты из файла')+`<p>TX
 function importResult(r){showDialog(dialogTitle('Файл обработан')+`<div class='import-result' role='status'><p><strong>Новых чатов: ${number(r.added)}.</strong> Уже были в панели: ${number(r.existing)}.</p><p>Поставлено заданий: <strong>${number(r.queued)}</strong>. Уже есть незавершённый сбор: ${number(r.busy)}.</p><p>Повторов в файле: ${number(r.duplicates)}. Неверных записей: ${number(r.invalid_count)}.</p>${r.replayed?'<p>Этот запрос уже был выполнен. Повторные задания не созданы.</p>':''}</div>${r.invalid_count?`<details class='import-errors' open><summary>Пропущенные записи</summary><ul>${r.invalid_rows.map(row=>`<li>Строка ${row.line}: <code>${esc(row.value||'пустое поле')}</code><br>${esc(row.message)}</li>`).join('')}</ul>${r.invalid_count>r.invalid_rows.length?`<p>Показаны первые ${r.invalid_rows.length} ошибок.</p>`:''}</details>`:''}<div class='dialog-actions'>${button('close-dialog','Закрыть','light')}${button(r.queued?'go-jobs':'go-sources',r.queued?'Открыть очередь':'Открыть чаты','primary')}</div>`);}
 function viewDialog(){if(!selected.size)return;showDialog(dialogTitle('Смотреть выбранные истории')+`<p>Выбрано пользователей: <strong>${number(selected.size)}</strong>. Перед просмотром доступность историй будет проверена повторно. Уже просмотренные истории пропускаются. ${reactionPolicyText()}</p><form id='view-form'><label class='field'><span>Интервал между пользователями, сек.</span><input name='delay' type='number' inputmode='numeric' min='5' max='300' value='15' required><small>Внутренний предел приложения — ${state.view_limit_24h} историй за 24 часа. Запросы ожидания Telegram имеют приоритет.</small></label><div class='inline-error' id='view-error' role='alert'></div><div class='dialog-actions'>${button('close-dialog','Отмена','light')}<button class='btn primary' type='submit'>${icon('play')}Запустить</button></div></form>`);}
 function verifyServerState(value){if(value?.max_accounts!==15||value.module_version!==2||!Array.isArray(value.accounts)||Number(value.active_account)!==accountSlot)throw Object.assign(new Error('Новая серверная версия ещё не запущена.'),{status:503,code:'SERVER_UPDATE_REQUIRED'});return value;}
-async function sync(renderAfter=true){if(!server||!authenticated)return;state=verifyServerState(await api('/api/state'));pruneTaskSelection();if(page==='audience')await loadPeople();else if(renderAfter)render();const panel=document.getElementById('account-appeal-panel');if(dialog.open&&panel)panel.innerHTML=appealPanel();}
+async function sync(renderAfter=true){if(!server||!authenticated)return;state=verifyServerState(await api('/api/state'));pruneTaskSelection();if(page==='audience')await loadPeople();else{if(page==='overview')await loadDashboard();if(renderAfter)render();}const panel=document.getElementById('account-appeal-panel');if(dialog.open&&panel)panel.innerHTML=appealPanel();}
 async function loadPeople(){if(!server||!authenticated){people=[];totalPeople=0;renderPeople();return;}const request=++peopleRequest;const q=new URLSearchParams({search,source,active:String(activeOnly),offset:String(offset)});const d=await api('/api/people?'+q);if(request!==peopleRequest)return;people=d.people;totalPeople=d.total;renderPeople();}
-async function go(next){if(avatarPreview){URL.revokeObjectURL(avatarPreview);avatarPreview='';}page=next;if(next==='audience'){render();await loadPeople();}else render();window.scrollTo({top:0,behavior:'instant'});if(next==='account'){await loadProxies();if(state.account)await refreshProfile();}}
+async function go(next){if(avatarPreview){URL.revokeObjectURL(avatarPreview);avatarPreview='';}if(next!=='overview'){dashboardRequest++;dashboardLoading=false;}page=next;if(next==='audience'){render();await loadPeople();}else{render();if(next==='overview')await loadDashboard(true);}window.scrollTo({top:0,behavior:'instant'});if(next==='account'){await loadProxies();if(state.account)await refreshProfile();}}
 dialog.addEventListener('cancel',e=>{if(dialog.dataset.login==='true')e.preventDefault();});
 document.addEventListener('click',async e=>{
  const target=e.target.closest('[data-action],[data-tab]');if(!target)return;
@@ -449,6 +528,10 @@ document.addEventListener('click',async e=>{
  if(target.dataset.tab){try{await go(target.dataset.tab);}catch(err){toast(err.message);}return;}
  const action=target.dataset.action,id=target.dataset.id;
  try{
+  if(action==='dashboard-refresh'){await loadDashboard(true);return;}
+  if(action==='dashboard-mode'){await setDashboardMode(target.dataset.mode);return;}
+  if(action==='dashboard-account'){const slot=Number(target.dataset.slot);if(!connectedAccounts().some(a=>Number(a.slot)===slot))return;dashboardMode='account';if(slot!==accountSlot)await selectAccount(slot);else await loadDashboard(true);return;}
+  if(action==='dashboard-tasks-prev'||action==='dashboard-tasks-next'){dashboardOffset=Math.max(0,dashboardOffset+(action==='dashboard-tasks-next'?50:-50));dashboardUpdated=0;await loadDashboard(true);return;}
   if(action==='select-account'){await selectAccount(target.dataset.slot||id);return;}
   if(action==='add-account'){if(accountWrites||profileBusy){toast('Дождитесь завершения сохранения.');return;}const occupied=new Set(connectedAccounts().map(a=>Number(a.slot)));const free=Array.from({length:15},(_,i)=>i+1).find(slot=>!occupied.has(slot));if(!free){toast('Можно подключить до 15 аккаунтов.');return;}page='account';await selectAccount(free);return;}
   if(action==='check-username'){await checkUsername(target);return;}
@@ -520,11 +603,13 @@ document.addEventListener('click',async e=>{
   if(action==='export'){const exportSlot=accountSlot,exportEpoch=accountEpoch;const q=new URLSearchParams({search,source,active:String(activeOnly)});const r=await fetch('/api/people/export?'+q,{credentials:'same-origin',headers:{'X-Story-Account':String(exportSlot)}});if(exportEpoch!==accountEpoch)throw scopeChanged();if(!r.ok)throw new Error('Не удалось скачать аудиторию. Обновите страницу.');const blob=await r.blob();if(exportEpoch!==accountEpoch)throw scopeChanged();const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download='zavod-account-'+exportSlot+'-audience.csv';link.click();setTimeout(()=>URL.revokeObjectURL(url),10000);}
   if(action==='confirm-disconnect'){showDialog(dialogTitle('Отключить аккаунт?')+`<p>Все его задания будут остановлены. Подключение, сессия и собранная аудитория будут удалены из приложения.</p><div class='dialog-actions'>${button('close-dialog','Отмена','light')}${button('disconnect','Отключить','danger')}</div>`);}
   if(action==='disconnect'){target.textContent='Отключаем…';const result=await api('/api/account',{method:'DELETE'});selected.clear();dialog.close();await sync();toast(result.message);}
-  if(action==='logout'){await api('/api/auth/logout',{method:'POST'});authenticated=false;csrf='';state={account:null,sources:[],jobs:[],events:[],stats:{people:0,active:0,views_24h:0},view_limit_24h:200};page='overview';render();showLogin();}
+  if(action==='logout'){await api('/api/auth/logout',{method:'POST'});resetDashboard();authenticated=false;csrf='';state={account:null,sources:[],jobs:[],events:[],stats:{people:0,active:0,views_24h:0},view_limit_24h:200};page='overview';render();showLogin();}
  }catch(err){toast(err.message);}finally{if(target.isConnected)target.disabled=false;}
 });
 document.addEventListener('change',async e=>{
  try{
+ if(e.target.id==='dashboard-hour'){const value=Number(e.target.value);if(Number.isInteger(value)&&value>=0&&value<24){dashboardHour=value;render();}return;}
+ if(e.target.id==='dashboard-task-picker'){const value=e.target.value;if(value&&!dashboardTasks?.tasks?.some(t=>t.kind+':'+t.id===value)&&value!==dashboardTaskKey)return;dashboardTaskKey=value;dashboardTaskData=null;dashboardUpdated=0;dashboardRequest++;if(value)await loadDashboard(true);else{dashboardLoading=false;render();}return;}
  if(e.target.id==='task-status-filter'){taskFilter=['all','active','waiting','done','failed'].includes(e.target.value)?e.target.value:'all';selectedTaskCards.clear();render();return;}
  if(e.target.id==='chat-report-sort'){await showChatReport(e.target.value);return;}
  if(e.target.id==='work-schedule-mode'){const block=document.getElementById('schedule-intervals');if(block)block.hidden=e.target.value==='always';return;}
@@ -538,6 +623,11 @@ document.addEventListener('change',async e=>{
  }catch(err){toast(err.message);}
 });
 document.addEventListener('input',e=>{if(e.target.name==='username'){const form=e.target.closest('form'),result=form?.querySelector('.username-result');if(result){form.dataset.usernameProbe='';result.textContent='';result.dataset.state='';}}if(e.target.closest('#people-add-form'))e.target.closest('form').elements.request_id.value=crypto.randomUUID();if(e.target.id==='people-search'){search=e.target.value;offset=0;clearTimeout(searchTimer);searchTimer=setTimeout(()=>loadPeople().catch(err=>toast(err.message)),300);}if(e.target.closest('.profile-form')){const saved=e.target.closest('form').querySelector('.profile-saved');if(saved)saved.textContent='';}});
+document.addEventListener('submit',async e=>{
+ if(e.target.id!=='dashboard-task-search-form')return;e.preventDefault();
+ dashboardSearch=String(new FormData(e.target).get('search')||'').trim().slice(0,80);dashboardOffset=0;dashboardTaskKey='';dashboardTaskData=null;dashboardUpdated=0;
+ await loadDashboard(true);
+});
 document.addEventListener('submit',async e=>{
  const form=e.target;if(!['proxy-form','proxy-assignment-form'].includes(form.id))return;e.preventDefault();
  if(!online())return;
@@ -765,7 +855,7 @@ async function boot(){
    connectionIssue(err.status||0,err.status===429?err.retryAfter:undefined);return;
   }
   bootRetries=0;bootRetryAt=0;pollRetryAt=0;connectionPending=false;returnedFromWake=false;stopBackendWake();
-  render();startPolling();
+  render();startPolling();await loadDashboard();
  }catch{connectionIssue(0);}
  finally{booting=false;}
 }

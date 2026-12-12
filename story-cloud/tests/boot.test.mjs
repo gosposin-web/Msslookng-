@@ -62,6 +62,138 @@ function optimizedState(extra={}){
   masslook_tasks:[task('first','Первая задача','queued'),task('second','Вторая задача','done')],...extra};
 }
 
+function dashboardFixture(scope='all',slot=1,extra={}){
+ const stamp=1796760000,account={slot,user_id:'90000',name:'Dashboard owner',username:'owner',created_at:1};
+ return {version:1,scope,active_account:slot,as_of:stamp,window_start:stamp-86400,window_seconds:86400,
+  totals:{views:155,authors:67,reactions:22,unconfirmed_stories:3,unconfirmed_reactions:1},
+  accounts:[{slot,account,status:'waiting',stats:{views:155,authors:67,reactions:22,unconfirmed_stories:3,unconfirmed_reactions:1},tasks:{running:0,waiting:1},
+   view_budget:{used:158,limit:777,remaining:619,confirmed:155,unconfirmed:3},reaction_budget:{used:23,limit:777,remaining:754},
+   discovery:{settings:{hour_limit:300,day_limit:1500},hour_used:21,day_used:100,next_available_at:stamp+100},
+   safety:{blocked:false,reactions_enabled:false},schedule:{allowed:false,next_open_at:stamp+3600},cooldown_until:0,waits:[{pause_reason:'manual',steps:2,next_run:0}]}],
+  tasks:{waiting:1},series:Array.from({length:24},(_,i)=>({start:stamp-86400+i*3600,end:stamp-86400+(i+1)*3600,views:i===23?155:0,reactions:i===23?22:0})),future_records:0,...extra};
+}
+function dashboardTaskFixture(id='task-one',extra={}){
+ return {active_account:1,as_of:1796760000,period:'lifetime',task:{id,kind:'task',name:'Задание '+id,created_at:1796700000,status:'waiting'},
+  totals:{checked:2198,found:107,viewed:159,reacted:22,unconfirmed:38,query_count:13,cache_hits:9,work_ms:180000,tracked_steps:2,checks_per_minute:72},
+  steps:{done:4,waiting:1,queued:95},total_steps:100,finished_steps:4,failed_runs:1,reaction_stats:{disabled:5},current:{message:'Ожидаем расписание',next_run:0},metrics_note:'Метрики учитываются с обновления.',...extra};
+}
+function dashboardResponder(path,count,options){
+ if(path==='/api/state')return json(optimizedState({dashboard_version:1}));
+ if(path.startsWith('/api/dashboard?'))return json(dashboardFixture(new URL('https://example.test'+path).searchParams.get('scope')));
+ if(path.startsWith('/api/dashboard/tasks?'))return json({active_account:1,tasks:[{id:'task-one',kind:'task',name:'Первая задача',filename:'groups.txt'}],offset:0,limit:50,total:1});
+ if(path==='/api/dashboard/tasks/task/task-one')return json(dashboardTaskFixture());
+ return normal(path);
+}
+
+test('Dashboard separates stories, unique authors and unknown attempts with a 24-hour chart',async()=>{
+ const h=await harness(dashboardResponder);const html=h.elements['#app'].innerHTML;
+ assert.match(html,/Дашборд/);assert.match(html,/Уникальных авторов/);assert.match(html,/Без повторов между аккаунтами/);
+ assert.match(html,/Историй без подтверждения/);assert.match(html,/У одного автора бывает несколько историй/);
+ assert.match(html,/Автореакции выключены/);assert.match(html,/Ручная пауза/);assert.match(html,/Следующий запуск/);
+ assert.match(html,/dashboard-enabled/);assert.match(html,/>Обзор</);assert.match(html,/id='dashboard-hour'/);
+ assert.equal(h.requests.filter(r=>r.path.startsWith('/api/dashboard?')).length,1);
+ assert(!h.requests.some(r=>r.options.method&&r.options.method!=='GET'));
+ await h.changeField('dashboard-hour','0');assert.match(h.elements['#app'].innerHTML,/<option value='0' selected>/);
+ const old=await harness(path=>path==='/api/state'?json(optimizedState()):normal(path));
+ assert(!old.requests.some(r=>r.path.startsWith('/api/dashboard')));assert.doesNotMatch(old.elements['#app'].innerHTML,/dashboard-enabled/);
+});
+
+test('Dashboard account mode and task reports are scoped and use different reporting periods',async()=>{
+ const h=await harness(dashboardResponder);
+ assert(!h.requests.some(r=>r.path.startsWith('/api/dashboard/tasks')));
+ await h.clickAction('dashboard-mode',{mode:'account'});
+ const accountRead=h.requests.find(r=>r.path==='/api/dashboard?scope=account');assert.equal(accountRead.options.headers['X-Story-Account'],'1');
+ await h.clickAction('dashboard-mode',{mode:'task'});const html=h.elements['#app'].innerHTML;
+ assert.match(html,/За всё время задания/);assert.match(html,/Повторные проверки в разных чатах/);assert.match(html,/Нагрузк|нагрузк/);
+ assert.match(html,/Метрики учитываются с обновления/);assert.match(html,/Реакции: решения и результаты/);
+ assert.doesNotMatch(html,/id='dashboard-hour'/);assert.match(html,/id='dashboard-task-picker'/);
+ assert.equal(h.requests.filter(r=>r.path==='/api/dashboard/tasks/task/task-one').length,1);
+});
+
+test('Dashboard refresh is throttled and stops when the page is closed or hidden',async()=>{
+ const h=await harness(dashboardResponder);const reads=()=>h.requests.filter(r=>r.path.startsWith('/api/dashboard?')).length;
+ await h.poll();h.advance(29999);await h.poll();assert.equal(reads(),1);
+ h.advance(1);await h.poll();assert.equal(reads(),2);
+ await h.visibility('hidden');h.advance(60000);await h.poll();assert.equal(reads(),2);
+ await h.visibility('visible');await h.clickAction('go-jobs');h.advance(60000);await h.poll();assert.equal(reads(),2);
+ await vm.runInContext("go('overview')",h.context);assert.equal(reads(),3);
+});
+
+test('Dashboard ETags keep cached data private and a newer mode rejects a late response',async()=>{
+ let release,slow=false;
+ const h=await harness((path,count,options)=>{
+  if(path==='/api/dashboard?scope=all'){
+   if(slow)return new Promise(resolve=>release=resolve);
+   return options.headers['If-None-Match']?new Response(null,{status:304}):json(dashboardFixture(),200,{ETag:'"dashboard-one"'});
+  }
+  return dashboardResponder(path,count,options);
+ });
+ await h.clickAction('dashboard-refresh');const reads=h.requests.filter(r=>r.path==='/api/dashboard?scope=all');
+ assert.equal(reads[1].options.headers['If-None-Match'],'"dashboard-one"');assert.equal(reads[1].options.cache,'no-store');
+ slow=true;const refresh=h.clickAction('dashboard-refresh');await h.settle();
+ await h.clickAction('dashboard-mode',{mode:'account'});release(json(dashboardFixture('all',1,{totals:{views:999999}})));await refresh;
+ assert.equal(vm.runInContext('dashboardData.scope',h.context),'account');assert.doesNotMatch(h.elements['#app'].innerHTML,/999.?999/);
+});
+
+test('Switching account discards an old dashboard response and clears the task selection',async()=>{
+ let release;
+ const first=optimizedState({dashboard_version:1}),second={...first.account,slot:2,user_id:'90002',name:'Second dashboard'};
+ const h=await harness((path,count,options)=>{
+  const slot=Number(options?.headers?.['X-Story-Account']||1);
+  if(path==='/api/state')return json({...first,accounts:[first.account,second],active_account:slot,account:slot===2?second:first.account});
+  if(path==='/api/dashboard?scope=account'&&slot===1)return new Promise(resolve=>release=resolve);
+  if(path.startsWith('/api/dashboard?'))return json(dashboardFixture(new URL('https://example.test'+path).searchParams.get('scope'),slot));
+  return normal(path);
+ });
+ const opening=h.clickAction('dashboard-mode',{mode:'account'});await h.settle();
+ await vm.runInContext('selectAccount(2)',h.context);release(json(dashboardFixture('account',1)));await opening;
+ assert.equal(vm.runInContext('dashboardData.active_account',h.context),2);assert.equal(vm.runInContext('dashboardTaskKey',h.context),'');
+ assert.equal(vm.runInContext('dashboardLoading',h.context),false);
+});
+
+test('Task picker pagination and search do not expose hidden cards or stale task details',async()=>{
+ let release;
+ const h=await harness((path,count,options)=>{
+  if(path.startsWith('/api/dashboard/tasks?')){
+   const q=new URL('https://example.test'+path).searchParams;
+   const suffix=q.get('offset')==='50'?'two':'one';
+   return json({active_account:1,tasks:[{id:'task-'+suffix,kind:'task',name:q.get('search')||'Visible '+suffix}],offset:Number(q.get('offset')),limit:50,total:q.get('search')?1:51});
+  }
+  if(path==='/api/dashboard/tasks/task/task-two')return json(dashboardTaskFixture('task-two'));
+  if(path==='/api/dashboard/tasks/task/task-one'&&release!==undefined)return new Promise(resolve=>release=resolve);
+  return dashboardResponder(path,count,options);
+ });
+ await h.clickAction('dashboard-mode',{mode:'task'});await h.clickAction('dashboard-tasks-next');
+ assert.match(h.elements['#app'].innerHTML,/Visible two/);assert.equal(vm.runInContext('dashboardOffset',h.context),50);
+ await h.changeField('dashboard-task-picker','task:task-two');assert.match(h.elements['#app'].innerHTML,/Задание task-two/);
+ release=null;const search=h.submitForm('dashboard-task-search-form',{search:'<unsafe>'});await h.settle();
+ await h.clickAction('dashboard-mode',{mode:'account'});release(json(dashboardTaskFixture('task-one',{task:{name:'Stale task'}})));await search;
+ assert.equal(vm.runInContext('dashboardMode',h.context),'account');assert.doesNotMatch(h.elements['#app'].innerHTML,/Stale task|<unsafe>/);
+});
+
+test('Dashboard errors retain the actual timestamp, honor Retry-After and recover on request',async()=>{
+ let limited=true;
+ const h=await harness((path,count,options)=>path.startsWith('/api/dashboard?')&&limited?json({detail:'Подождите'},429,{'Retry-After':'90'}):dashboardResponder(path,count,options));
+ assert.match(h.elements['#app'].innerHTML,/Подождите/);assert.doesNotMatch(h.elements['#app'].innerHTML,/Обновлено /);
+ const reads=()=>h.requests.filter(r=>r.path.startsWith('/api/dashboard?')).length;
+ await h.clickAction('dashboard-refresh');h.advance(60000);await h.poll();assert.equal(reads(),1);
+ limited=false;h.advance(30000);await h.clickAction('dashboard-refresh');assert.equal(reads(),2);assert.match(h.elements['#app'].innerHTML,/Обновлено /);
+ assert.doesNotMatch(h.elements['#app'].innerHTML,/Подождите/);
+});
+
+test('Deleted task reports are removed and dashboard names remain escaped',async()=>{
+ let deleted=false;
+ const h=await harness((path,count,options)=>{
+  if(path==='/api/dashboard/tasks/task/task-one')return deleted?json({detail:'Задание не найдено.'},404):json(dashboardTaskFixture('task-one',{task:{id:'task-one',kind:'task',name:'<script>bad</script>',status:'done',created_at:1}}));
+  if(path==='/api/dashboard?scope=all')return json(dashboardFixture('all',1,{accounts:[{...dashboardFixture().accounts[0],account:{name:'<img src=x onerror=bad>',username:'<unsafe>'}}]}));
+  return dashboardResponder(path,count,options);
+ });
+ assert.match(h.elements['#app'].innerHTML,/&lt;img src=x/);assert.doesNotMatch(h.elements['#app'].innerHTML,/<img src=x/);
+ await h.clickAction('dashboard-mode',{mode:'task'});assert.match(h.elements['#app'].innerHTML,/&lt;script&gt;bad/);
+ deleted=true;await h.clickAction('dashboard-refresh');assert.equal(vm.runInContext('dashboardTaskData',h.context),null);
+ assert.match(h.elements['#app'].innerHTML,/Задание не найдено/);assert.doesNotMatch(h.elements['#app'].innerHTML,/bad&lt;\/script/);
+});
+
 test('Discovery controls save per-account budgets without exposing them on old backends',async()=>{
  let current=optimizedState();const h=await harness((path,count,options)=>{
   if(path==='/api/state')return json(current);

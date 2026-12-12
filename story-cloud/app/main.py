@@ -47,6 +47,7 @@ from .masslook_tasks import create_task, list_tasks, task_chats, control_task
 from .task_deletion import hide_task, hide_job, bulk_control
 from .discovery import state as discovery_state, save_settings as save_discovery_settings
 from .task_reports import reaction_stats, REACTION_REASONS, chat_report, report_csv
+from .dashboard import dashboard as read_dashboard, task_options, task_dashboard, Reader as DashboardReader
 from .people_imports import (MAX_PEOPLE_FILE, PeopleImportError, PeopleList,
                              normalize_person, parse_people_file, queue_people)
 from .proxies import ProxyStoreError
@@ -440,6 +441,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 'max_file_chats':MAX_FILE_CHATS,'task_delete_version':1,
                 'discovery_version':1,'discovery':discovery_state(db),
                 'task_bulk_version':1,'chat_report_version':1,'reaction_report_version':1,
+                'dashboard_version':1,
                 'reaction_reason_labels':REACTION_REASONS,
                 'stats':{'people':counts['people'],'active':counts['active'],'views_24h':budget['confirmed']},
                 'view_budget':budget,'reaction_limit_24h':REACTION_LIMIT_24H,'reaction_policy_version':REACTION_POLICY_VERSION,
@@ -949,6 +951,32 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
     def report_chats(sort: str='yield',offset: int=0,limit: int=25,login=Depends(authenticated)):
         try:return chat_report(db,sort=sort,offset=offset,limit=limit)
         except ValueError as exc:raise HTTPException(422,str(exc)) from None
+
+    @app.get('/api/dashboard')
+    def dashboard_snapshot(request: Request,scope: str='all',login=Depends(authenticated)):
+        try:return conditional_json(request,read_dashboard(hub,db.slot,scope=scope))
+        except ValueError as exc:raise HTTPException(422,str(exc)) from None
+
+    @app.get('/api/dashboard/tasks')
+    def dashboard_tasks(request: Request,offset: int=0,search: str='',login=Depends(authenticated)):
+        try:
+            if not 0<=offset<=2147483647 or len(search)>80:raise ValueError('Некорректные параметры списка заданий.')
+            with hub.databases[1].connect() as c:
+                c.execute('BEGIN');reader=DashboardReader(c,db.slot)
+                result=task_options(reader,offset=offset,search=search) if reader.account() else {'tasks':[],'total':0,'offset':0,'limit':50,'search':search}
+                return conditional_json(request,result|{'active_account':db.slot})
+        except ValueError as exc:raise HTTPException(422,str(exc)) from None
+
+    @app.get('/api/dashboard/tasks/{kind}/{identifier}')
+    def dashboard_task(request: Request,kind: str,identifier: str,login=Depends(authenticated)):
+        try:
+            if len(identifier)>128:raise SourceStoreError('Задание не найдено.',404)
+            with hub.databases[1].connect() as c:
+                c.execute('BEGIN');reader=DashboardReader(c,db.slot)
+                if not reader.account():raise SourceStoreError('Задание не найдено.',404)
+                result=task_dashboard(reader,kind,identifier)|{'active_account':db.slot,'as_of':now()}
+                return conditional_json(request,result)
+        except SourceStoreError as exc:raise HTTPException(exc.status,str(exc)) from None
 
     @app.get('/api/reports/chats.csv')
     def export_chat_report(sort: str='yield',login=Depends(authenticated)):
