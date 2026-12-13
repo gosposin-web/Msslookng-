@@ -3,18 +3,19 @@ import asyncio
 import re
 import sqlite3
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 from .db import DB
 
-MAX_ACCOUNTS = 15
+MAX_ACCOUNTS = 30
 SCOPED_TABLES = frozenset({
     'account', 'account_profile', 'sources', 'people', 'source_people',
     'jobs', 'job_people', 'views', 'view_attempts', 'events', 'runtime',
     'source_imports', 'source_import_jobs', 'people_imports',
     'reaction_tasks', 'reaction_send_attempts', 'channel_requests', 'channels', 'masslook_seen',
     'masslook_tasks', 'masslook_task_jobs', 'account_safety', 'account_appeals',
-    'discovery_usage', 'discovery_cache',
+    'discovery_usage', 'discovery_cache', 'profile_generations',
 })
 SCOPED_INDEXES = frozenset({
     'jobs_queue', 'jobs_source_created', 'job_people_unchecked',
@@ -36,6 +37,11 @@ def scoped_sql(sql, slot):
     account_slot(slot)
     if slot == 1:
         return sql
+    return _scoped_sql_cached(sql, slot)
+
+
+@lru_cache(maxsize=2048)
+def _scoped_sql_cached(sql, slot):
     prefix = f'account_{slot}_'
     tokens = re.findall(r"""'(?:''|[^'])*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[A-Za-z_][A-Za-z0-9_]*|\s+|.""", sql, re.S)
     significant = [i for i, token in enumerate(tokens) if not token.isspace()]
@@ -88,9 +94,14 @@ class ScopedConnection(sqlite3.Connection):
 
 
 class AccountDB(DB):
-    def __init__(self, path: Path, slot=1):
+    def __init__(self, path: Path, slot=1, *, schema_ready=False):
         self.slot = account_slot(slot)
-        super().__init__(path)
+        if schema_ready:
+            # The root initialized every account namespace on this same file.
+            self.path = Path(path)
+            self.on_change = None
+        else:
+            super().__init__(path)
 
     def initialize_schema(self):
         super().initialize_schema()
@@ -124,7 +135,7 @@ class AccountHub:
     def __init__(self, path, cipher, gateway_factory, worker_factory, storage_factory=None):
         root = AccountDB(Path(path), 1)
         self.databases = {1: root}
-        self.databases.update({slot: AccountDB(Path(path), slot) for slot in range(2, MAX_ACCOUNTS + 1)})
+        self.databases.update({slot: AccountDB(Path(path), slot, schema_ready=True) for slot in range(2, MAX_ACCOUNTS + 1)})
         self.storage = storage_factory(root) if storage_factory else None
         if self.storage:
             for db in self.databases.values():

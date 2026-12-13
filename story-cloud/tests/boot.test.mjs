@@ -85,6 +85,109 @@ function dashboardResponder(path,count,options){
  return normal(path);
 }
 
+function zavodTwoState(slot=1,extra={}){
+ const accounts=[1,30].map(slot=>({slot,user_id:String(90000+slot),name:'Owner '+slot,username:'owner_'+slot,
+  first_name:'Owner',last_name:String(slot),created_at:1,profile_loaded:true,about:'Описание',has_avatar:false}));
+ return {...emptyState,max_accounts:30,active_account:slot,account:accounts.find(a=>a.slot===slot),accounts,
+  safety_version:1,account_safety:{blocked:false},profile_generator_version:2,profile_generation:null,...extra};
+}
+function generatedProfile(id='synthetic-request',extra={}){
+ return {id,status:'done',plan:{first_name:'Алина',last_name:'Виртуальный персонаж · смотри био',username:'alina_a1234567',about:'«Вдохновение рядом»'},
+  steps:Object.fromEntries(['about','name','username','photo'].map(f=>[f,{status:'done',message:'Подтверждено Telegram.'}])),
+  next_allowed_at:Math.floor(Date.now()/1000)+600,avatar_url:'/api/account/profile/generator/avatar/draw1_0123456789abcdef0123456789abcdef',message:'Профиль обновлён.',...extra};
+}
+function zavodTwoResponder(path,count,options){
+ const slot=Number(options?.headers?.['X-Story-Account']||1);
+ if(path==='/api/state')return json(zavodTwoState(slot));
+ if(path==='/api/account/profile')return json({account:zavodTwoState(slot).account});
+ return normal(path);
+}
+
+test('ZAVOD 2.0 uses thirty slots and keeps the fifteen-slot backend fallback usable',async()=>{
+ const h=await harness(zavodTwoResponder);await h.clickAction('go-account');
+ assert.match(h.elements['#app'].innerHTML,/2 из 30 подключено/);assert.match(h.elements['#app'].innerHTML,/<option value='30'/);
+ assert.match(h.elements['#app'].innerHTML,/ZAVOD <span>2\.0<\/span>/);
+ await h.changeField('account-picker','30');assert.equal(vm.runInContext('accountSlot',h.context),30);
+ assert.match(h.elements['#app'].innerHTML,/Аккаунт 30 · Профиль/);
+ assert(h.requests.some(r=>r.path==='/api/account/profile'&&r.options.headers['X-Story-Account']==='30'));
+ const old=await harness(path=>path==='/api/state'?json(optimizedState()):normal(path));
+ assert.doesNotMatch(old.elements['#app'].innerHTML,/<option value='30'/);assert.equal(vm.runInContext('accountLimit()',old.context),15);
+});
+
+test('The blue generator control sits below recovery and is hidden without its capability',async()=>{
+ const h=await harness(zavodTwoResponder);await h.clickAction('go-account');const html=h.elements['#app'].innerHTML;
+ assert.match(html,/data-action='recovery-open'[\s\S]*id='profile-generator-controls'[\s\S]*class='btn primary' data-action='generate-profile'/);
+ assert.match(html,/Новый рисованный персонаж при каждом нажатии/);
+ const old=await harness((path,count,options)=>path==='/api/state'?json(zavodTwoState(1,{profile_generator_version:undefined})):zavodTwoResponder(path,count,options));
+ await old.clickAction('go-account');assert.doesNotMatch(old.elements['#app'].innerHTML,/data-action='generate-profile'/);
+ await old.clickAction('generate-profile');assert(!old.requests.some(r=>r.path==='/api/account/profile/generate'));
+});
+
+test('Generator sends one scoped CSRF request and locks account changes and repeated clicks',async()=>{
+ let release,latest=null;
+ const h=await harness((path,count,options)=>{
+  if(path==='/api/state')return json(zavodTwoState(1,{profile_generation:latest}));
+  if(path==='/api/account/profile/generate')return new Promise(resolve=>release=()=>{latest=generatedProfile(JSON.parse(options.body).request_id);resolve(json({generation:latest}));});
+  return zavodTwoResponder(path,count,options);
+ });
+ await h.clickAction('go-account');const pending=h.clickAction('generate-profile');await h.settle();
+ await h.changeField('account-picker','30');assert.equal(vm.runInContext('accountSlot',h.context),1);
+ await h.clickAction('generate-profile');assert.equal(h.requests.filter(r=>r.path==='/api/account/profile/generate').length,1);
+ release();await pending;const write=h.requests.find(r=>r.path==='/api/account/profile/generate');
+ assert.equal(write.options.headers['X-Story-Account'],'1');assert.equal(write.options.headers['X-CSRF-Token'],'test-csrf');
+ assert.match(JSON.parse(write.options.body).request_id,/^[a-f0-9-]{36}$/);
+ assert.match(h.elements['#dialog'].innerHTML,/Виртуальный персонаж/);
+ assert.match(h.elements['#dialog'].innerHTML,/draw1_[0-9a-f]{32}\?account=1/);assert.equal(vm.runInContext('profileBusy',h.context),false);
+ await h.clickAction('generate-profile');assert.equal(h.requests.filter(r=>r.path==='/api/account/profile/generate').length,1);
+});
+
+test('A lost generator reply is recovered by a read without sending the four fields again',async()=>{
+ let id;
+ const h=await harness((path,count,options)=>{
+  if(path==='/api/account/profile/generate'){id=JSON.parse(options.body).request_id;throw new Error('Synthetic lost response');}
+  if(path.startsWith('/api/account/profile/generate/'))return json({generation:generatedProfile(id,{status:'uncertain',steps:{photo:{status:'uncertain',message:'Проверьте Telegram.'}}})});
+  return zavodTwoResponder(path,count,options);
+ });
+ await h.clickAction('go-account');await h.clickAction('generate-profile');
+ assert.equal(h.requests.filter(r=>r.path==='/api/account/profile/generate').length,1);
+ assert(h.requests.some(r=>r.path==='/api/account/profile/generate/'+id));
+ assert.match(h.elements['#dialog'].innerHTML,/Не подтверждено/);assert.equal(vm.runInContext('generationPendingId',h.context),'');
+});
+
+test('Retry after a missing generator journal uses the original idempotency key',async()=>{
+ let attempts=0;
+ const h=await harness((path,count,options)=>{
+  if(path==='/api/account/profile/generate'){attempts++;if(attempts===1)throw new Error('Synthetic interrupted request');return json({generation:generatedProfile(JSON.parse(options.body).request_id)});}
+  if(path.startsWith('/api/account/profile/generate/'))return json({detail:'Not found'},404);
+  return zavodTwoResponder(path,count,options);
+ });
+ await h.clickAction('go-account');await h.clickAction('generate-profile');await h.clickAction('generate-profile');
+ const writes=h.requests.filter(r=>r.path==='/api/account/profile/generate');assert.equal(writes.length,2);
+ assert.equal(JSON.parse(writes[0].options.body).request_id,JSON.parse(writes[1].options.body).request_id);
+});
+
+test('Restricted accounts never send generator writes and result fields remain escaped',async()=>{
+ const blocked=await harness((path,count,options)=>path==='/api/state'?json(zavodTwoState(1,{account_safety:{blocked:true,message:'Restricted'}})):zavodTwoResponder(path,count,options));
+ await blocked.clickAction('go-account');await blocked.clickAction('generate-profile');assert(!blocked.requests.some(r=>r.path==='/api/account/profile/generate'));
+ const h=await harness((path,count,options)=>path==='/api/account/profile/generate'?json({generation:generatedProfile('example',{plan:{first_name:'<script>bad</script>',last_name:'<img src=x>',about:'<unsafe>'},avatar_url:'https://untrusted.test/track.png'})}):zavodTwoResponder(path,count,options));
+ await h.clickAction('go-account');await h.clickAction('generate-profile');
+ assert.match(h.elements['#dialog'].innerHTML,/&lt;script&gt;bad/);assert.doesNotMatch(h.elements['#dialog'].innerHTML,/<script>|<img src=x>|untrusted\.test/);
+});
+
+test('Unchanged generator polling retains the existing preview and report DOM',async()=>{
+ const h=await harness((path,count,options)=>path==='/api/state'?json(zavodTwoState(1,{profile_generation:generatedProfile()})):zavodTwoResponder(path,count,options));
+ let replacements=0;const result={dataset:{},querySelector:()=>null};
+ Object.defineProperty(result,'innerHTML',{set(){replacements++;}});h.elements['#profile-generator-status']=result;
+ vm.runInContext('updateGeneratorPanel();updateGeneratorPanel()',h.context);assert.equal(replacements,1);
+ vm.runInContext("state.profile_generation.message='Новый результат';updateGeneratorPanel()",h.context);assert.equal(replacements,2);
+});
+
+test('Connected account cards start folded while all thirty slots remain in the header picker',async()=>{
+ const h=await harness(zavodTwoResponder);await h.clickAction('go-account');const html=h.elements['#app'].innerHTML;
+ assert.match(html,/<details class='account-list' data-keep='account-list'><summary>/);
+ assert.match(html,/<option value='30'/);assert.match(html,/data-action='select-account' data-slot='30'/);
+});
+
 test('Dashboard separates stories, unique authors and unknown attempts with a 24-hour chart',async()=>{
  const h=await harness(dashboardResponder);const html=h.elements['#app'].innerHTML;
  assert.match(html,/Дашборд/);assert.match(html,/Уникальных авторов/);assert.match(html,/Без повторов между аккаунтами/);

@@ -11,6 +11,47 @@ from test_app import setup,account,source,tick
 
 
 @pytest.mark.asyncio
+async def test_read_quantum_reduces_flush_rounds_and_stops_at_an_action_delay(setup,monkeypatch):
+    _,db,_,worker,config=setup;account(db,config)
+    class Storage:
+        ready=True;restore_generation=1;flushes=0
+        async def flush(self):self.flushes+=1
+    store=Storage();worker.storage=store
+    steps=[]
+    async def read_step(job):
+        steps.append(job['id']);db.execute('UPDATE jobs SET checked=checked+1 WHERE id=?',(job['id'],));return 0
+    monkeypatch.setattr(worker,'masslook',read_step)
+    for number in (8,12):
+        jid=db.create_job('masslook',{});db.update_job(jid,status='running');before=store.flushes
+        await worker.process(jid,read_steps=number)
+        assert db.job(jid)['checked']==number and store.flushes-before==3
+    assert len(steps)==20
+    async def action_step(job):
+        db.execute('UPDATE jobs SET checked=checked+1 WHERE id=?',(job['id'],));return 5
+    monkeypatch.setattr(worker,'masslook',action_step)
+    jid=db.create_job('masslook',{});db.update_job(jid,status='running');await worker.process(jid)
+    assert db.job(jid)['checked']==1 and db.job(jid)['next_run']>=now()+4
+
+
+@pytest.mark.asyncio
+async def test_empty_cloud_slot_does_not_flush_or_poll_task_queues(setup,monkeypatch):
+    _,db,_,worker,_=setup
+    class Store:
+        ready=True;restore_generation=1
+        async def flush(self):raise AssertionError('Empty account must not flush another account changes')
+    worker.storage=Store();original=asyncio.sleep;asleep=asyncio.Event()
+    async def slept(seconds):asleep.set();await original(100)
+    monkeypatch.setattr('app.worker.asyncio.sleep',slept)
+    def claim():raise AssertionError('Empty account must not claim work')
+    monkeypatch.setattr(db,'claim',claim)
+    task=asyncio.create_task(worker.run())
+    try:await asyncio.wait_for(asleep.wait(),2)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):await task
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('exc',[errors.SessionRevokedError(None),errors.UserDeactivatedBanError(None),
                               AccountAccessError('ACCOUNT_FROZEN','Аккаунт заморожен.')])
 async def test_account_wide_failure_pauses_all_queued_work(setup,exc):

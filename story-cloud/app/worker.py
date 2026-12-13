@@ -26,8 +26,8 @@ ACTIVE = ('queued','running','waiting','paused')
 TERMINAL = ('done','failed','cancelled')
 STORY_BATCH_SIZE = 1
 SCAN_PAGE_SIZE = 100
-READ_QUANTUM_STEPS = 8
-READ_QUANTUM_SECONDS = 2
+READ_QUANTUM_STEPS = 12
+READ_QUANTUM_SECONDS = 3
 
 
 class Worker:
@@ -43,6 +43,9 @@ class Worker:
             try:
                 if self.storage:
                     if not self.storage.ready:
+                        await asyncio.sleep(1)
+                        continue
+                    if not self.db.account():
                         await asyncio.sleep(1)
                         continue
                     await self.storage.flush()

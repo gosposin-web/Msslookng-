@@ -131,7 +131,7 @@ def test_dashboard_auth_scope_validation_private_etag_and_missing_task(setup,mon
         assert client.get('/api/dashboard/tasks?'+query).status_code==422
     assert client.get('/api/dashboard/tasks/job/missing').status_code==404
     assert client.get('/api/dashboard/tasks/no_kind/missing').status_code==422
-    assert client.get('/api/dashboard',headers={'X-Story-Account':'16'}).status_code==400
+    assert client.get('/api/dashboard',headers={'X-Story-Account':'31'}).status_code==400
 
 
 def test_task_details_do_not_cross_account_boundaries(setup):

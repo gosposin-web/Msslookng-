@@ -32,14 +32,18 @@ class DB:
                     id INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE CHECK(id=1),
                     first_name TEXT NOT NULL DEFAULT '', last_name TEXT NOT NULL DEFAULT '',
                     photo BLOB, photo_id TEXT NOT NULL DEFAULT '', photo_revision TEXT NOT NULL DEFAULT '',
-                    updated_at INTEGER NOT NULL);
+                    updated_at INTEGER NOT NULL,
+                    about TEXT NOT NULL DEFAULT '', is_premium INTEGER,
+                    personal_channel_id TEXT NOT NULL DEFAULT '',personal_channel_title TEXT NOT NULL DEFAULT '',
+                    personal_channel_username TEXT NOT NULL DEFAULT '');
                 CREATE TABLE IF NOT EXISTS sources (
                     id TEXT PRIMARY KEY, ref TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
                     mode TEXT NOT NULL, max_users INTEGER NOT NULL, created_at INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS people (
                     user_id TEXT PRIMARY KEY, name TEXT NOT NULL, username TEXT,
                     peer BLOB NOT NULL, stories TEXT NOT NULL DEFAULT '[]',
-                    checked_at INTEGER, created_at INTEGER NOT NULL);
+                    checked_at INTEGER, created_at INTEGER NOT NULL,
+                    is_premium INTEGER,premium_checked_at INTEGER,is_transient INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS source_people (
                     source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
                     user_id TEXT NOT NULL REFERENCES people(user_id) ON DELETE CASCADE,
@@ -51,7 +55,13 @@ class DB:
                     found INTEGER NOT NULL DEFAULT 0, viewed INTEGER NOT NULL DEFAULT 0,
                     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
                     next_run INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '',
-                    retries INTEGER NOT NULL DEFAULT 0);
+                    retries INTEGER NOT NULL DEFAULT 0,
+                    reacted INTEGER NOT NULL DEFAULT 0,viewed_users INTEGER NOT NULL DEFAULT 0,
+                    unconfirmed INTEGER NOT NULL DEFAULT 0,pause_reason TEXT NOT NULL DEFAULT '',
+                    hidden INTEGER NOT NULL DEFAULT 0,query_count INTEGER NOT NULL DEFAULT 0,
+                    cache_hits INTEGER NOT NULL DEFAULT 0,work_ms INTEGER NOT NULL DEFAULT 0,
+                    metrics_started_at INTEGER NOT NULL DEFAULT 0,metrics_base_checked INTEGER NOT NULL DEFAULT 0,
+                    report_failed INTEGER NOT NULL DEFAULT 0,reaction_stats TEXT NOT NULL DEFAULT '{}');
                 CREATE TABLE IF NOT EXISTS job_people (
                     job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
                     user_id TEXT NOT NULL REFERENCES people(user_id) ON DELETE CASCADE,
@@ -99,7 +109,7 @@ class DB:
                     id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
                     name TEXT NOT NULL, filename TEXT NOT NULL, mode TEXT NOT NULL,
                     max_users INTEGER NOT NULL, delay INTEGER NOT NULL, status TEXT NOT NULL,
-                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,hidden INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS masslook_task_jobs (
                     task_id TEXT NOT NULL REFERENCES masslook_tasks(id) ON DELETE CASCADE,
                     job_id TEXT NOT NULL UNIQUE REFERENCES jobs(id) ON DELETE CASCADE,
@@ -112,6 +122,7 @@ class DB:
                     account_id TEXT NOT NULL,user_id TEXT NOT NULL,story_id INTEGER NOT NULL,
                     job_id TEXT NOT NULL,status TEXT NOT NULL,expires INTEGER NOT NULL,
                     message TEXT NOT NULL DEFAULT '',updated_at INTEGER NOT NULL,
+                    emoji TEXT NOT NULL DEFAULT '👍',author_policy TEXT NOT NULL DEFAULT 'nonpremium',
                     PRIMARY KEY(account_id,user_id,story_id));
                 CREATE TABLE IF NOT EXISTS channels (
                     id TEXT PRIMARY KEY,title TEXT NOT NULL,username TEXT,peer BLOB NOT NULL,
@@ -122,6 +133,10 @@ class DB:
                 CREATE TABLE IF NOT EXISTS channel_requests (
                     id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,result TEXT NOT NULL,
                     status TEXT NOT NULL,created_at INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS profile_generations (
+                    id TEXT PRIMARY KEY,owner_id INTEGER NOT NULL DEFAULT 1 REFERENCES account(id) ON DELETE CASCADE,
+                    account_id TEXT NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status,next_run,created_at);
                 CREATE INDEX IF NOT EXISTS jobs_source_created ON jobs(source_id,created_at);
                 CREATE INDEX IF NOT EXISTS job_people_unchecked ON job_people(job_id,checked,user_id);

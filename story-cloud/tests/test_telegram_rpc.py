@@ -139,7 +139,7 @@ async def test_decoder_failures_are_visible_in_task_details_without_payload_leak
 
 
 @pytest.mark.asyncio
-async def test_bounded_read_quantum_advances_eight_pages_with_one_checkpoint_boundary(setup,monkeypatch):
+async def test_bounded_read_quantum_advances_twelve_pages_with_one_checkpoint_boundary(setup,monkeypatch):
     _,db,gateway,worker,config=setup
     account(db,config);source(db);db.execute('UPDATE sources SET max_users=5000')
     jid=db.create_job('masslook',{'phase':'gather','cursor':0,'user_ids':[],'position':0,'delay':5},'source')
@@ -156,8 +156,8 @@ async def test_bounded_read_quantum_advances_eight_pages_with_one_checkpoint_bou
     monkeypatch.setattr('app.worker.READ_QUANTUM_SECONDS',100)
     assert db.claim()==jid
     await worker.process(jid)
-    assert len(pages)==8 and db.job(jid)['checked']==800
-    assert len(flushed)==3 and flushed[-1]==800
+    assert len(pages)==12 and db.job(jid)['checked']==1200
+    assert len(flushed)==3 and flushed[-1]==1200
     assert db.one('SELECT COUNT(*) n FROM people')['n']==0
     assert gateway.calls==[]
 

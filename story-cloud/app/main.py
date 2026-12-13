@@ -32,7 +32,7 @@ from .account_appeal import begin_appeal, stop_appeal, public_appeal
 from .reaction_limits import pacing_budget, save_settings as save_reaction_settings, record_flood_wait
 from .work_schedule import state as work_state, save as save_work_schedule
 from .channel_posts import MAX_CHANNEL_POSTS
-from .telegram import TelegramError, TelegramGateway, normalize_chat, api_credentials
+from .telegram import TelegramError, TelegramGateway, normalize_chat, api_credentials, PROFILE_GUARD
 from .worker import VIEW_LIMIT_24H, Worker
 from .policy import REACTION_LIMIT_24H, REACTION_POLICY_VERSION
 from .account_safety import (public_state as public_safety, protect, require_active,
@@ -48,6 +48,8 @@ from .task_deletion import hide_task, hide_job, bulk_control
 from .discovery import state as discovery_state, save_settings as save_discovery_settings
 from .task_reports import reaction_stats, REACTION_REASONS, chat_report, report_csv
 from .dashboard import dashboard as read_dashboard, task_options, task_dashboard, Reader as DashboardReader
+from .profile_generator import (generate as generate_profile, latest as latest_generation,
+                                get_result as generation_result, avatar as generated_avatar)
 from .people_imports import (MAX_PEOPLE_FILE, PeopleImportError, PeopleList,
                              normalize_person, parse_people_file, queue_people)
 from .proxies import ProxyStoreError
@@ -211,6 +213,10 @@ class UsernameInput(BaseModel):
     username: str = Field(default='',max_length=33)
 
 
+class ProfileGenerationInput(BaseModel):
+    request_id: str = Field(min_length=16,max_length=80,pattern=r'^[A-Za-z0-9_-]+$')
+
+
 def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
     config=config or Config.from_env()
     config.validate()
@@ -255,7 +261,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                     await storage_task
                 await storage.close()
 
-    app=FastAPI(title='ZAVOD 1.0',lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
+    app=FastAPI(title='ZAVOD 2.0',lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
     app.state.hub=hub
     app.state.db=hub.databases[1]
     app.state.gateway=hub.gateways[1]
@@ -301,7 +307,8 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
     @app.middleware('http')
     async def account_context(request,call_next):
         raw=request.headers.get('x-story-account')
-        if raw is None and request.method in ('GET','HEAD') and request.url.path=='/api/account/profile/photo':
+        if raw is None and request.method in ('GET','HEAD') and (request.url.path=='/api/account/profile/photo' or
+                request.url.path.startswith('/api/account/profile/generator/avatar/')):
             raw=request.query_params.get('account')
         raw=raw or '1'
         if not re.fullmatch(r'[1-9][0-9]?',raw) or int(raw)>MAX_ACCOUNTS:
@@ -441,7 +448,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 'max_file_chats':MAX_FILE_CHATS,'task_delete_version':1,
                 'discovery_version':1,'discovery':discovery_state(db),
                 'task_bulk_version':1,'chat_report_version':1,'reaction_report_version':1,
-                'dashboard_version':1,
+                'dashboard_version':1,'profile_generator_version':2,'profile_generation':latest_generation(db),
                 'reaction_reason_labels':REACTION_REASONS,
                 'stats':{'people':counts['people'],'active':counts['active'],'views_24h':budget['confirmed']},
                 'view_budget':budget,'reaction_limit_24h':REACTION_LIMIT_24H,'reaction_policy_version':REACTION_POLICY_VERSION,
@@ -564,23 +571,45 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
         return JSONResponse(payload,status_code=status,
                             headers={'Retry-After':str(error.retry_after)} if error.retry_after else {})
 
-    async def profile_action(operation, *, mutation=False, result_key='account'):
+    @asynccontextmanager
+    async def profile_lock(wait):
+        try:
+            async with asyncio.timeout(wait):
+                await gateway.lock.acquire()
+        except TimeoutError:
+            raise HTTPException(409,'Аккаунт занят. Дождитесь окончания действия и повторите генерацию.') from None
+        try:yield
+        finally:gateway.lock.release()
+
+    async def profile_action(operation, *, mutation=False, result_key='account', timeout=45, wait_for_lock=0):
         need_account()
-        if gateway.lock.locked():
+        if gateway.lock.locked() and not wait_for_lock:
             raise HTTPException(409,'Аккаунт занят другим действием. Дождитесь его окончания или приостановите задание.')
         try:
-            async with gateway.lock:
+            async with profile_lock(wait_for_lock or 45):
+                need_account()
                 check_telegram_cooldown()
+                identity=db.account()['user_id']
+                generation=getattr(storage,'restore_generation',0)
+                def guard_profile():
+                    if storage and (not storage.ready or generation!=storage.restore_generation):
+                        raise SnapshotError('Сохранение восстановлено во время изменения профиля. Проверьте результат без повторной отправки.')
+                    if not db.account() or db.account()['user_id']!=identity:
+                        raise AccountAccessError('ACCOUNT_CHANGED','Подключение аккаунта изменилось. Действие остановлено.')
                 if storage:
                     await storage.flush()
-                async with asyncio.timeout(45):
-                    profile = await operation()
-                if mutation:
-                    db.event('Профиль обновлён в Telegram.')
-                # Profile reads update the durable cache too.
-                if storage:
-                    await storage.flush()
-                return {'ok':True,result_key:profile}
+                guard_profile()
+                token=PROFILE_GUARD.set(guard_profile)
+                try:
+                    async with asyncio.timeout(timeout):
+                        profile = await operation()
+                    guard_profile()
+                    if mutation:db.event('Профиль обновлён в Telegram.')
+                    # Profile reads update the durable cache too.
+                    if storage:await storage.flush()
+                    guard_profile()
+                    return {'ok':True,result_key:profile}
+                finally:PROFILE_GUARD.reset(token)
         except HTTPException:
             raise
         except SnapshotError as exc:
@@ -707,6 +736,33 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
     async def profile_name(body: NameInput,login=Depends(authenticated)):
         return await profile_action(lambda:gateway.change_name(body.first_name,body.last_name),mutation=True)
 
+    @app.post('/api/account/profile/generate')
+    async def profile_generate(body: ProfileGenerationInput,login=Depends(authenticated)):
+        need_account()
+        if db.one('SELECT id FROM profile_generations WHERE id=?',(body.request_id,)):
+            try:return {'ok':True,'generation':generation_result(db,body.request_id)|{'replayed':True}}
+            except AccountAccessError as exc:return error_response(exc)
+        return await profile_action(lambda:generate_profile(db,gateway,storage,body.request_id),
+                                    result_key='generation',timeout=90,wait_for_lock=8)
+
+    @app.get('/api/account/profile/generate/{request_id}')
+    def profile_generation_status(request_id: str,login=Depends(authenticated)):
+        try:return {'generation':generation_result(db,request_id)}
+        except AccountAccessError:raise HTTPException(404,'Запрос генерации не найден.') from None
+
+    @app.get('/api/account/profile/generator/avatar/{identifier}')
+    async def generated_profile_avatar(identifier: str,request: Request,login=Depends(authenticated)):
+        account=db.account()
+        if not account or not db.one("SELECT id FROM profile_generations WHERE account_id=? AND json_extract(payload,'$.plan.avatar')=? LIMIT 1",
+                                     (account['user_id'],identifier)):
+            raise HTTPException(404,'Изображение не найдено.')
+        try:_,thumbnail=await asyncio.to_thread(generated_avatar,identifier)
+        except AccountAccessError:raise HTTPException(404,'Изображение не найдено.') from None
+        etag='"'+hashlib.sha256(thumbnail).hexdigest()+'"'
+        headers={'ETag':etag,'Cache-Control':'private, max-age=86400','Vary':'Cookie, X-Story-User, X-Story-Account'}
+        if request.headers.get('if-none-match')==etag:return Response(status_code=304,headers=headers)
+        return Response(thumbnail,media_type='image/jpeg',headers=headers)
+
     @app.post('/api/account/profile/about')
     async def profile_about(body: AboutInput,login=Depends(authenticated)):
         return await profile_action(lambda:gateway.change_about(body.about),mutation=True)
@@ -814,7 +870,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 c.execute('DELETE FROM jobs WHERE id IN (SELECT job_id FROM masslook_task_jobs)')
                 c.execute('DELETE FROM masslook_tasks')
             db.event('Аккаунт отключён. Локальные данные сессии и аудитории удалены.')
-        return {'ok':True,'revoked':revoked,'message':('Облачная сессия завершена.' if revoked else 'Данные удалены. Завершите сессию ZAVOD 1.0 в настройках Telegram, если она осталась активной.')}
+        return {'ok':True,'revoked':revoked,'message':('Облачная сессия завершена.' if revoked else 'Данные удалены. Завершите сессию ZAVOD 2.0 в настройках Telegram, если она осталась активной.')}
 
     @app.post('/api/sources')
     def add_source(body: SourceInput,login=Depends(authenticated)):

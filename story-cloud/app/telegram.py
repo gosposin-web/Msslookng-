@@ -4,6 +4,7 @@ import io
 import re
 import uuid
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,12 @@ from .telegram_rpc import preserve_no_updates_decoder
 from .appeal_gateway import AppealGateway, request_allowed as appeal_request_allowed
 
 preserve_no_updates_decoder()
+PROFILE_GUARD = ContextVar('profile_snapshot_guard', default=None)
+
+
+def check_profile_guard():
+    guard = PROFILE_GUARD.get()
+    if guard: guard()
 
 
 class TelegramError(ValueError):
@@ -55,7 +62,7 @@ def create_cloud_client(session, api_id, api_hash, *, receive_updates,proxy=None
     # opentele patches Telethon's constructor globally and adds an `api` argument
     # before api_id. Positional credentials silently turn api_hash into an int.
     return TelegramClient(session,api_id=api_id,api_hash=api_hash,
-        device_model='ZAVOD 1.0',system_version='Cloud Linux',app_version='1.0',
+        device_model='ZAVOD 2.0',system_version='Cloud Linux',app_version='2.0',
         receive_updates=receive_updates,flood_sleep_threshold=0,request_retries=0,
         connection_retries=1,retry_delay=1,timeout=10,**({'proxy':proxy} if proxy else {}))
 
@@ -201,6 +208,7 @@ class TelegramGateway(AppealGateway):
         from .account_safety import protect, require_active
         from .account_access import account_error
         async def guarded(sender,request,*args,**kwargs):
+            check_profile_guard()
             config=isinstance(request,functions.help.GetAppConfigRequest)
             self_read=(isinstance(request,functions.users.GetUsersRequest) and len(request.id)==1
                        and isinstance(request.id[0],types.InputUserSelf))
@@ -212,6 +220,7 @@ class TelegramGateway(AppealGateway):
             if not (recovery or config or self_read or appeal):
                 from .discovery import before_rpc
                 await before_rpc(request)
+            check_profile_guard()
             try:return await original(sender,request,*args,**kwargs)
             except Exception as exc:
                 if not recovery:protect(self.db,account_error(exc))
@@ -305,6 +314,7 @@ class TelegramGateway(AppealGateway):
                     await asyncio.wait_for(desktop_client.disconnect(),timeout=5)
 
     def cache_profile(self, me, photo=None, *, replace_photo=False, photo_id=None):
+        check_profile_guard()
         if str(me.id) != self.db.account()['user_id']:
             raise AccountAccessError('ACCOUNT_MISMATCH','Сессия не соответствует подключённому аккаунту.')
         with self.db.connect() as c:
@@ -319,6 +329,7 @@ class TelegramGateway(AppealGateway):
 
     async def cache_full_profile(self, client, me):
         full=await client(functions.users.GetFullUserRequest(types.InputUserSelf()))
+        check_profile_guard()
         value=full.full_user
         channel_id=str(getattr(value,'personal_channel_id',None) or '')
         channel=next((c for c in getattr(full,'chats',[]) if str(c.id)==channel_id),None)
@@ -331,7 +342,6 @@ class TelegramGateway(AppealGateway):
         client = await self.client_for_account()
         me = await inspect_account(client)
         self.cache_profile(me)
-        await self.cache_full_profile(client,me)
         photo_id = str(getattr(getattr(me,'photo',None),'photo_id','') or '')
         saved = self.db.one('SELECT photo_id,photo IS NOT NULL AS has_photo FROM account_profile WHERE id=1')
         if not saved or saved['photo_id'] != photo_id or (photo_id and not saved['has_photo']):
@@ -339,8 +349,6 @@ class TelegramGateway(AppealGateway):
             if photo is not None and len(photo) > 5*1024*1024:
                 raise AccountAccessError('PHOTO_SIZE','Telegram вернул слишком большую фотографию профиля.')
             self.cache_profile(me, photo, replace_photo=True, photo_id=photo_id)
-        else:
-            self.cache_profile(me)
         return await self.cache_full_profile(client,me)
 
     async def change_name(self, first_name, last_name):
@@ -416,7 +424,7 @@ class TelegramGateway(AppealGateway):
         # The RPC's photo is authoritative; no second write or automatic retry.
         return self.cache_profile(me,thumbnail,replace_photo=True,photo_id=str(result.photo.id))
 
-    async def change_about(self, about):
+    async def change_about(self, about, *, refresh=True):
         if '\x00' in about:
             raise AccountAccessError('ABOUT_INVALID','Описание содержит недопустимый символ.')
         client=await self.client_for_account()
@@ -424,7 +432,13 @@ class TelegramGateway(AppealGateway):
         limit=140 if bool(getattr(me,'premium',False)) else 70
         if len(about)>limit:
             raise AccountAccessError('ABOUT_TOO_LONG',f'Описание этого аккаунта — до {limit} символов.')
-        await client(functions.account.UpdateProfileRequest(about=about))
+        changed=await client(functions.account.UpdateProfileRequest(about=about))
+        if not refresh:
+            if not isinstance(changed,types.User) or changed.id!=me.id:
+                raise AccountAccessError('PROFILE_WRITE_UNCERTAIN','Telegram не подтвердил изменение описания.')
+            self.cache_profile(changed)
+            self.db.execute('UPDATE account_profile SET about=?,updated_at=? WHERE id=1',(about,now()))
+            return self.db.public_account()
         return await self.read_profile()
 
     async def premium_for_person(self, person):
