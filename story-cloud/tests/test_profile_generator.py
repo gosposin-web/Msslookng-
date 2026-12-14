@@ -35,7 +35,9 @@ def test_one_click_changes_four_fields_preserves_link_and_replays_without_writes
     assert protocol.me.first_name==plan['first_name'] and protocol.me.last_name in generator.SURNAMES
     assert re.fullmatch(r'[a-z]+_[0-9a-f]{8}',protocol.me.username)
     assert protocol.about.startswith('«') and 'https://t.me/synthetic_channel' in protocol.about and len(protocol.about)<=70
-    assert 'ИИ' not in protocol.about and 'Виртуальный персонаж' in protocol.me.last_name
+    assert 'ИИ' not in protocol.about and protocol.me.last_name in generator.SURNAMES
+    base,emoji=protocol.me.first_name.rsplit(' ',1)
+    assert base in {name for name,_ in generator.NAMES} and emoji in generator.EMOJIS
     assert re.fullmatch(r'draw1_[0-9a-f]{32}',plan['avatar'])
     assert len(effects(protocol))==4 and protocol.upload[:2]==b'\xff\xd8'
     repeated=create(client,key).json()['generation'];assert repeated['replayed'] and repeated['plan']==plan
@@ -262,7 +264,9 @@ def test_new_plans_use_fresh_drawing_seeds_and_keep_quotes_separate_from_charact
     assert len({plan['avatar'] for plan in plans})==40
     assert all(re.fullmatch(r'draw1_[0-9a-f]{32}',p['avatar']) for p in plans)
     assert all(p['about'].startswith('«') and 'ИИ' not in p['about'] and 'персонаж' not in p['about'] for p in plans)
-    assert all('Виртуальный персонаж' in p['last_name'] and len(p['last_name'])<=64 for p in plans)
+    assert all(p['last_name'] in generator.SURNAMES and len(p['last_name'])<=64 for p in plans)
+    assert all(p['first_name'].rsplit(' ',1)[0] in {name for name,_ in generator.NAMES} and p['first_name'].rsplit(' ',1)[1] in generator.EMOJIS for p in plans)
+    assert all('виртуальн' not in (p['first_name']+' '+p['last_name']+' '+p['about']).lower() for p in plans)
 
 
 def test_drawing_is_stable_for_retry_and_distinct_across_a_broad_selection():
@@ -308,10 +312,28 @@ def test_rejected_character_name_prevents_uploading_its_portrait(panel,monkeypat
     create(client,key);assert len(effects(protocol))==1
 
 
-def test_name_ack_without_the_character_marker_stops_before_the_portrait(panel,monkeypatch):
+def test_name_ack_with_a_different_name_stops_before_the_portrait(panel,monkeypatch):
     client,app,protocol=panel
     async def no_marker(*args):return {'first_name':'Synthetic','last_name':'Old name'}
     monkeypatch.setattr(app.state.gateway,'change_name',no_marker)
+    result=create(client).json()['generation']
+    assert result['status']=='uncertain' and result['steps']['name']['status']=='uncertain'
+    assert result['steps']['photo']['status']=='skipped' and len(effects(protocol))==1
+
+
+def test_russian_names_and_smileys_may_repeat_without_blocking_a_new_plan(monkeypatch):
+    monkeypatch.setattr(generator.secrets,'choice',lambda values:values[0])
+    first=generator.plan_for({})
+    second=generator.plan_for({}, {'plan':first})
+    assert first['first_name']==second['first_name']=='Алина ✊'
+    assert first['last_name']==second['last_name']=='Чек био'
+    assert first['avatar']!=second['avatar']
+
+
+def test_name_ack_must_confirm_the_emoji_as_well_as_the_call_to_action(panel,monkeypatch):
+    client,app,protocol=panel
+    async def missing_emoji(first,last):return {'first_name':first.rsplit(' ',1)[0],'last_name':last}
+    monkeypatch.setattr(app.state.gateway,'change_name',missing_emoji)
     result=create(client).json()['generation']
     assert result['status']=='uncertain' and result['steps']['name']['status']=='uncertain'
     assert result['steps']['photo']['status']=='skipped' and len(effects(protocol))==1

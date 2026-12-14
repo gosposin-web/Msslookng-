@@ -23,9 +23,13 @@ FIELDS = ('about', 'name', 'username', 'photo')
 NAMES = (('Алина', 'alina'), ('Анна', 'anna'), ('Мария', 'maria'), ('Ева', 'eva'),
          ('София', 'sofia'), ('Дарья', 'daria'), ('Виктория', 'vika'), ('Полина', 'polina'),
          ('Алиса', 'alisa'), ('Кира', 'kira'), ('Валерия', 'valeria'), ('Милана', 'milana'),
-         ('Елизавета', 'liza'), ('Вероника', 'nika'), ('Екатерина', 'katya'), ('Анастасия', 'nastya'))
-SURNAMES = ('Виртуальный персонаж', 'Виртуальный персонаж · смотри био',
-            'Виртуальный персонаж · читай био', 'Виртуальный персонаж · больше в био')
+         ('Елизавета', 'liza'), ('Вероника', 'nika'), ('Екатерина', 'katya'), ('Анастасия', 'nastya'),
+         ('Елена', 'elena'), ('Галина', 'galina'), ('Ольга', 'olga'), ('Ирина', 'irina'),
+         ('Наталья', 'natalya'), ('Татьяна', 'tanya'), ('Светлана', 'sveta'), ('Юлия', 'yulia'),
+         ('Надежда', 'nadya'), ('Людмила', 'lyuda'), ('Любовь', 'lyuba'), ('Вера', 'vera'))
+EMOJIS = ('✊', '😁', '😊', '✨', '🌸', '💫', '💛', '😌', '🌿', '🦋', '☀️', '😎')
+SURNAMES = ('Чек био', 'Смотри закреп', 'Чекни опис', 'Читай описание',
+            'Загляни в био', 'Больше в описании')
 BIOS = ('«В каждом дне есть место хорошему»', '«Счастье складывается из мелочей»',
         '«Сохраняй моменты, которые согревают»', '«Мечтам нужны маленькие шаги»',
         '«Смотри на мир с любопытством»', '«Пусть сегодня будет чуть больше света»')
@@ -71,6 +75,7 @@ def latest(db):
 
 def plan_for(profile, previous=None):
     first, stem = secrets.choice(NAMES)
+    first += ' '+secrets.choice(EMOJIS)
     suffix = secrets.choice(SURNAMES)
     about = secrets.choice(BIOS)
     # Preserve the current public destination; never invent or silently replace it.
@@ -163,8 +168,8 @@ async def _apply(db,gateway,storage,request_id,uid,last,generation,guard,durable
             require_active(db)
             result = await actions[field]()
             guard()
-            if field=='name' and (not isinstance(result,dict) or result.get('last_name')!=plan['last_name']):
-                raise AccountAccessError('PROFILE_WRITE_UNCERTAIN','Telegram не подтвердил имя виртуального персонажа.')
+            if field=='name' and (not isinstance(result,dict) or any(result.get(key)!=plan[key] for key in ('first_name','last_name'))):
+                raise AccountAccessError('PROFILE_WRITE_UNCERTAIN','Telegram не подтвердил изменение имени и фамилии.')
             value['steps'][field]={'status':'done','message':'Подтверждено Telegram.'};save()
             await durable()
         except BaseException as exc:

@@ -92,7 +92,7 @@ function zavodTwoState(slot=1,extra={}){
   safety_version:1,account_safety:{blocked:false},profile_generator_version:2,profile_generation:null,...extra};
 }
 function generatedProfile(id='synthetic-request',extra={}){
- return {id,status:'done',plan:{first_name:'Алина',last_name:'Виртуальный персонаж · смотри био',username:'alina_a1234567',about:'«Вдохновение рядом»'},
+ return {id,status:'done',plan:{first_name:'Виктория ✊',last_name:'Смотри закреп',username:'alina_a1234567',about:'«Вдохновение рядом»'},
   steps:Object.fromEntries(['about','name','username','photo'].map(f=>[f,{status:'done',message:'Подтверждено Telegram.'}])),
   next_allowed_at:Math.floor(Date.now()/1000)+600,avatar_url:'/api/account/profile/generator/avatar/draw1_0123456789abcdef0123456789abcdef',message:'Профиль обновлён.',...extra};
 }
@@ -117,7 +117,7 @@ test('ZAVOD 2.0 uses thirty slots and keeps the fifteen-slot backend fallback us
 test('The blue generator control sits below recovery and is hidden without its capability',async()=>{
  const h=await harness(zavodTwoResponder);await h.clickAction('go-account');const html=h.elements['#app'].innerHTML;
  assert.match(html,/data-action='recovery-open'[\s\S]*id='profile-generator-controls'[\s\S]*class='btn primary' data-action='generate-profile'/);
- assert.match(html,/Новый рисованный персонаж при каждом нажатии/);
+ assert.match(html,/русское женское имя со смайликом/);
  const old=await harness((path,count,options)=>path==='/api/state'?json(zavodTwoState(1,{profile_generator_version:undefined})):zavodTwoResponder(path,count,options));
  await old.clickAction('go-account');assert.doesNotMatch(old.elements['#app'].innerHTML,/data-action='generate-profile'/);
  await old.clickAction('generate-profile');assert(!old.requests.some(r=>r.path==='/api/account/profile/generate'));
@@ -136,7 +136,8 @@ test('Generator sends one scoped CSRF request and locks account changes and repe
  release();await pending;const write=h.requests.find(r=>r.path==='/api/account/profile/generate');
  assert.equal(write.options.headers['X-Story-Account'],'1');assert.equal(write.options.headers['X-CSRF-Token'],'test-csrf');
  assert.match(JSON.parse(write.options.body).request_id,/^[a-f0-9-]{36}$/);
- assert.match(h.elements['#dialog'].innerHTML,/Виртуальный персонаж/);
+ assert.match(h.elements['#dialog'].innerHTML,/Виктория ✊/);assert.match(h.elements['#dialog'].innerHTML,/Смотри закреп/);
+ assert.doesNotMatch(h.elements['#dialog'].innerHTML,/виртуальн/i);
  assert.match(h.elements['#dialog'].innerHTML,/draw1_[0-9a-f]{32}\?account=1/);assert.equal(vm.runInContext('profileBusy',h.context),false);
  await h.clickAction('generate-profile');assert.equal(h.requests.filter(r=>r.path==='/api/account/profile/generate').length,1);
 });

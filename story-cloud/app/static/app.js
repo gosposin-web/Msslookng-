@@ -509,13 +509,13 @@ function generatorControls(){
  if(!generatorFeatures())return '';
  const next=state.profile_generation?.next_allowed_at||0,waiting=next>Date.now()/1000;
  const disabled=profileBusy||profileLoading||safetyBlocked()||waiting||state.cooldown_until>Date.now()/1000;
- return button('generate-profile',profileBusy?'Генерируем…':'Сгенерировать','primary',disabled?'disabled':'')+`<p class='field-hint'>${safetyBlocked()?'Доступно после восстановления аккаунта.':waiting?'Следующая генерация после '+esc(date(next))+'.':'Новый рисованный персонаж при каждом нажатии, без платного API. В био — цитата, в фамилии — отметка «Виртуальный персонаж». Заменит поля только этого аккаунта.'}</p>`;
+ return button('generate-profile',profileBusy?'Генерируем…':'Сгенерировать','primary',disabled?'disabled':'')+`<p class='field-hint'>${safetyBlocked()?'Доступно после восстановления аккаунта.':waiting?'Следующая генерация после '+esc(date(next))+'.':'Новый рисованный аватар, русское женское имя со смайликом и призыв в фамилии: «Чек био», «Смотри закреп» или «Чекни опис». В био — цитата. Заменит поля только этого аккаунта.'}</p>`;
 }
 function generatorReport(value=state.profile_generation){
  if(!value)return '';
  const labels={about:'Описание',name:'Имя и фамилия',username:'Username',photo:'Аватар'},statuses={done:'Готово',failed:'Не изменено',skipped:'Пропущено',uncertain:'Не подтверждено',pending:'Не выполнялось'};
  const plan=value.plan||{},photo=/^\/api\/account\/profile\/generator\/avatar\/draw1_[0-9a-f]{32}$/.test(value.avatar_url||'')?value.avatar_url:'';
- return `<details class='generator-report' data-keep='generation-${esc(value.id)}'><summary>Результат генерации: ${value.status==='done'?'готово':value.status==='partial'?'частично':'проверьте профиль'}</summary><div class='generator-preview'>${photo?`<img src='${esc(photo)}?account=${accountSlot}' alt='Рисованный виртуальный персонаж'>`:''}<div><strong>${esc(plan.first_name)} ${esc(plan.last_name)}</strong><p>@${esc(plan.username)}</p><p>${esc(plan.about)}</p></div></div><p>${esc(value.message||'Автоматического повтора изменений нет.')}</p><dl>${Object.entries(labels).map(([key,label])=>{const s=value.steps?.[key]||{};return `<div><dt>${label}</dt><dd><b>${esc(statuses[s.status]||'Не подтверждено')}</b>${s.message?`<span>${esc(s.message)}</span>`:''}</dd></div>`;}).join('')}</dl><p class='field-hint'>Показан сгенерированный вариант. Применённые поля отмечены отдельно. Изменения не откатываются автоматически.</p></details>`;
+ return `<details class='generator-report' data-keep='generation-${esc(value.id)}'><summary>Результат генерации: ${value.status==='done'?'готово':value.status==='partial'?'частично':'проверьте профиль'}</summary><div class='generator-preview'>${photo?`<img src='${esc(photo)}?account=${accountSlot}' alt='Новый рисованный аватар'>`:''}<div><strong>${esc(plan.first_name)} ${esc(plan.last_name)}</strong><p>@${esc(plan.username)}</p><p>${esc(plan.about)}</p></div></div><p>${esc(value.message||'Автоматического повтора изменений нет.')}</p><dl>${Object.entries(labels).map(([key,label])=>{const s=value.steps?.[key]||{};return `<div><dt>${label}</dt><dd><b>${esc(statuses[s.status]||'Не подтверждено')}</b>${s.message?`<span>${esc(s.message)}</span>`:''}</dd></div>`;}).join('')}</dl><p class='field-hint'>Показан сгенерированный вариант. Применённые поля отмечены отдельно. Изменения не откатываются автоматически.</p></details>`;
 }
 function updateGeneratorPanel(){
  const controls=document.getElementById('profile-generator-controls');if(controls)controls.innerHTML=generatorControls();
@@ -528,7 +528,7 @@ async function runProfileGenerator(){
  const slot=accountSlot,epoch=accountEpoch;
  const requestId=generationPendingId||crypto.randomUUID();generationPendingId=requestId;
  profileBusy=true;lockProfileForms(true);updateGeneratorPanel();
- showDialog(dialogTitle('Генерация · аккаунт '+slot)+`<p role='status'>Рисуем нового персонажа, подбираем цитату и свободный username, применяем поля. Дождитесь результата.</p>`);
+ showDialog(dialogTitle('Генерация · аккаунт '+slot)+`<p role='status'>Рисуем аватар, подбираем имя со смайликом, призыв в фамилии, цитату и свободный username. Дождитесь результата.</p>`);
  try{
   const data=await api('/api/account/profile/generate',{method:'POST',body:{request_id:requestId}});
   if(epoch!==accountEpoch)throw scopeChanged();
