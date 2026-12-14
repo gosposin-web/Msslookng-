@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 
 import pytest
 
@@ -22,9 +23,9 @@ def second_account(db,config):
     db.execute("UPDATE account SET user_id='90015',name='Second owner'")
 
 
-def test_dashboard_counts_actual_24h_results_and_deduplicates_global_authors(setup,monkeypatch):
+def test_dashboard_counts_current_moscow_day_and_deduplicates_global_authors(setup,monkeypatch):
     client,db,_,_,config=setup;account(db,config);login(client)
-    stamp=now();monkeypatch.setattr('app.db.now',lambda:stamp)
+    stamp=int(datetime.fromisoformat('2026-12-14T12:00:00+03:00').timestamp());monkeypatch.setattr('app.db.now',lambda:stamp)
     other=client.app.state.hub.databases[15];second_account(other,config)
     view(db,111,1,stamp-7200);view(db,111,2,stamp-3600);view(other,111,1,stamp-30)
     view(db,999,9,stamp-86400)  # Exact cutoff is outside the rolling window.
@@ -34,7 +35,9 @@ def test_dashboard_counts_actual_24h_results_and_deduplicates_global_authors(set
     reaction(db,333,4,stamp-10,'uncertain')
     result=client.get('/api/dashboard').json()
     assert result['totals']=={'views':3,'authors':1,'reactions':2,'unconfirmed_stories':1,'unconfirmed_reactions':1}
-    assert result['window_start']==stamp-86400 and len(result['series'])==24
+    assert result['window_start']==stamp-12*3600 and len(result['series'])==24
+    assert result['version']==2 and result['period']=='day' and result['timezone']=='Europe/Moscow'
+    assert result['reset_at']==stamp+12*3600
     assert sum(b['views'] for b in result['series'])==3
     assert sum(b['reactions'] for b in result['series'])==2
     first=result['accounts'][0]
@@ -88,7 +91,7 @@ def test_file_cards_are_not_counted_as_hundreds_of_tasks_and_deleted_history_rem
     assert state['totals']['views']==1 and state['tasks']['queued']==0
 
 
-def test_task_metrics_are_lifetime_separate_from_account_24h_stats(setup):
+def test_task_metrics_are_lifetime_separate_from_account_day_stats(setup):
     client,db,_,_,config=setup;account(db,config);login(client)
     task=create(client).json()['id']
     jobs=db.all('SELECT job_id FROM masslook_task_jobs WHERE task_id=? ORDER BY position',(task,))
@@ -149,3 +152,64 @@ def test_future_dated_results_are_flagged_and_do_not_inflate_activity_chart(setu
     assert result['future_records']==1 and result['totals']['views']==0
     assert sum(b['views'] for b in result['series'])==0
     assert result['accounts'][0]['view_budget']['used']==1
+
+
+def test_midnight_resets_reporting_but_preserves_rolling_budgets_and_ledgers(setup,monkeypatch):
+    client,db,_,_,config=setup;account(db,config);login(client)
+    end=int(datetime.fromisoformat('2027-01-01T00:00:00+03:00').timestamp())
+    start=end-86400;clock=[end-2];monkeypatch.setattr('app.db.now',lambda:clock[0])
+    view(db,101,1,start-1);view(db,102,2,start);view(db,103,3,end-2)
+    db.execute('INSERT INTO view_attempts VALUES(?,?,?,?)',('90000','104',4,end-2))
+    reaction(db,103,3,end-2)
+    before=client.get('/api/dashboard').json()
+    assert before['totals']['views']==2 and before['totals']['authors']==2 and before['totals']['reactions']==1
+    assert before['totals']['unconfirmed_stories']==1
+    assert before['accounts'][0]['view_budget']['used']==4
+    writes=[];db.on_change=lambda:writes.append(True)
+    clock[0]=end
+    after=client.get('/api/dashboard').json()
+    assert after['totals']==dict.fromkeys(before['totals'],0)
+    assert after['window_start']==end and after['reset_at']==end+86400
+    assert after['accounts'][0]['view_budget']['used']==2
+    assert after['accounts'][0]['reaction_budget']['used']==1
+    assert not writes and db.one('SELECT COUNT(*) n FROM views')['n']==3
+    assert sum(row['views']+row['reactions'] for row in after['series'])==0
+    view(db,105,5,end)
+    current=client.get('/api/dashboard').json()
+    assert current['totals']['views']==1 and current['series'][0]['views']==1
+
+
+def test_midnight_changes_etag_even_for_empty_statistics(setup,monkeypatch):
+    client,db,_,_,config=setup;account(db,config);login(client)
+    boundary=int(datetime.fromisoformat('2026-12-15T00:00:00+03:00').timestamp())
+    clock=[boundary-1];monkeypatch.setattr('app.db.now',lambda:clock[0])
+    first=client.get('/api/dashboard');clock[0]=boundary
+    next_day=client.get('/api/dashboard',headers={'If-None-Match':first.headers['etag']})
+    assert next_day.status_code==200 and next_day.headers['etag']!=first.headers['etag']
+    assert next_day.json()['window_start']==boundary
+    assert client.get('/api/dashboard',headers={'If-None-Match':next_day.headers['etag']}).status_code==304
+
+
+def test_account_phone_is_cached_and_scoped_without_telegram_reads(setup):
+    client,db,gw,_,config=setup;account(db,config);login(client)
+    other=client.app.state.hub.databases[30];second_account(other,config)
+    for source,number in [(db,'+19995550101'),(other,'+19995550102')]:
+        source.execute('INSERT INTO account_profile(id,updated_at,phone) VALUES(1,?,?)',(now(),number))
+    async def forbidden(*args,**kwargs):raise AssertionError('Phone reads must use the existing cache')
+    gw.read_profile=forbidden;gw.client_for_account=forbidden
+    all_data=client.get('/api/dashboard').json()
+    assert {row['account']['phone'] for row in all_data['accounts']}=={'+19995550101','+19995550102'}
+    scoped=client.get('/api/dashboard?scope=account',headers={'X-Story-Account':'30'})
+    assert scoped.json()['accounts'][0]['account']['phone']=='+19995550102'
+    assert '+19995550101' not in scoped.text and 'credential' not in scoped.text
+    assert 'private' in scoped.headers['cache-control']
+
+
+def test_restored_legacy_profile_gains_phone_column_without_overwriting_other_slots(setup):
+    client,db,_,_,config=setup;account(db,config)
+    other=client.app.state.hub.databases[30];second_account(other,config)
+    db.execute('INSERT INTO account_profile(id,updated_at,phone) VALUES(1,?,?)',(now(),'+19995550101'))
+    with db.connect() as c:c.execute('ALTER TABLE account_30_account_profile DROP COLUMN phone')
+    db.initialize_schema()
+    assert db.public_account()['phone']=='+19995550101'
+    assert other.public_account()['phone']==''

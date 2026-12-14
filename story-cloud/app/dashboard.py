@@ -1,8 +1,11 @@
-"""Read-only account snapshots and lifetime task statistics.
+"""Read-only Moscow calendar-day snapshots and lifetime task statistics.
 
 All account namespaces share one SQLite file. One read transaction keeps each
 dashboard internally consistent without contacting Telegram or changing queues.
 """
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
 from . import db as clock
 from .accounts import scoped_sql
 from .account_safety import state as safety_state
@@ -17,6 +20,15 @@ STATES = ('queued', 'running', 'waiting', 'paused', 'done', 'failed', 'cancelled
 STORY_JOBS = "'view','masslook','scan','people_import'"
 TASK_NAMES = {'view': 'Просмотр аудитории', 'masslook': 'Масслукинг',
               'scan': 'Проверка чата', 'people_import': 'Проверка списка пользователей'}
+REPORT_TIMEZONE = 'Europe/Moscow'
+
+
+def report_window(stamp):
+    zone = ZoneInfo(REPORT_TIMEZONE)
+    day = datetime.fromtimestamp(stamp, zone).date()
+    start = int(datetime.combine(day, time.min, zone).timestamp())
+    end = int(datetime.combine(day+timedelta(days=1), time.min, zone).timestamp())
+    return start, end
 
 
 class Reader:
@@ -34,7 +46,8 @@ class Reader:
         return dict(row) if row else None
 
     def account(self):
-        return self.one('SELECT user_id,name,username,created_at FROM account WHERE id=1')
+        return self.one('''SELECT a.user_id,a.name,a.username,a.created_at,COALESCE(p.phone,'') phone
+            FROM account a LEFT JOIN account_profile p ON p.id=a.id WHERE a.id=1''')
 
 
 def _counts(rows, key='status'):
@@ -71,22 +84,23 @@ def _allowance(timestamps, limit, stamp):
 
 def _account(db, account, stamp):
     cutoff = stamp - WINDOW_SECONDS; uid = account['user_id']
+    day_start, day_end = report_window(stamp)
     ledger = db.all('''SELECT viewed_at stamp,user_id,1 confirmed FROM views WHERE account_id=? AND viewed_at>?
         UNION ALL SELECT a.created_at stamp,a.user_id,0 confirmed FROM view_attempts a
         WHERE a.account_id=? AND a.created_at>? AND NOT EXISTS(SELECT 1 FROM views v
         WHERE v.account_id=a.account_id AND v.user_id=a.user_id AND v.story_id=a.story_id AND v.viewed_at>?)
         ORDER BY stamp''', (uid, cutoff, uid, cutoff, cutoff))
-    confirmed = [r for r in ledger if r['confirmed'] and r['stamp'] <= stamp]
-    unknown = [r for r in ledger if not r['confirmed'] and r['stamp'] <= stamp]
+    confirmed = [r for r in ledger if r['confirmed'] and day_start <= r['stamp'] <= stamp]
+    unknown = [r for r in ledger if not r['confirmed'] and day_start <= r['stamp'] <= stamp]
     reactions = db.all("SELECT updated_at stamp,status FROM reaction_tasks WHERE account_id=? AND updated_at>? "
                        "AND status IN ('done','sending','uncertain')", (uid, cutoff))
-    sent = [r for r in reactions if r['status'] == 'done' and r['stamp'] <= stamp]
-    reaction_unknown = sum(r['status'] != 'done' and r['stamp'] <= stamp for r in reactions)
-    series = [{'start': cutoff + hour*3600, 'end': cutoff + (hour+1)*3600, 'views': 0, 'reactions': 0}
+    sent = [r for r in reactions if r['status'] == 'done' and day_start <= r['stamp'] <= stamp]
+    reaction_unknown = sum(r['status'] != 'done' and day_start <= r['stamp'] <= stamp for r in reactions)
+    series = [{'start': day_start + hour*3600, 'end': day_start + (hour+1)*3600, 'views': 0, 'reactions': 0}
               for hour in range(24)]
     for rows, key in [(confirmed, 'views'), (sent, 'reactions')]:
         for row in rows:
-            series[min(23, max(0, (row['stamp']-cutoff)//3600))][key] += 1
+            series[min(23, max(0, (row['stamp']-day_start)//3600))][key] += 1
     authors = {r['user_id'] for r in confirmed}
     safety = safety_state(db); counts = _card_counts(db)
     waits = db.all('''SELECT pause_reason,MIN(CASE WHEN next_run>? THEN next_run END) next_run,
@@ -94,6 +108,7 @@ def _account(db, account, stamp):
         GROUP BY pause_reason ORDER BY steps DESC,pause_reason LIMIT 8''', (stamp,))
     cooldown = db.one("SELECT value FROM runtime WHERE key='telegram_wait_until'")
     schedule = schedule_state(db, at=stamp, connection=db)
+    # Only reporting resets at midnight. Safety budgets retain their rolling 24h ledger.
     budget = _allowance([r['stamp'] for r in ledger], VIEW_LIMIT_24H, stamp)
     budget.update(confirmed=sum(r['confirmed'] for r in ledger), unconfirmed=sum(not r['confirmed'] for r in ledger))
     status = ('restricted' if safety['status'] != 'active' else 'running' if counts['running'] else
@@ -120,9 +135,10 @@ def dashboard(hub, active_slot, *, scope='all'):
     if scope not in ('all', 'account'):
         raise ValueError('Выберите все аккаунты или текущий аккаунт.')
     stamp = clock.now(); accounts = []; authors = set()
+    day_start, day_end = report_window(stamp)
     totals = dict.fromkeys(('views', 'authors', 'reactions', 'unconfirmed_stories', 'unconfirmed_reactions'), 0)
     counts = dict.fromkeys(STATES, 0)
-    series = [{'start': stamp-WINDOW_SECONDS+i*3600, 'end': stamp-WINDOW_SECONDS+(i+1)*3600,
+    series = [{'start': day_start+i*3600, 'end': day_start+(i+1)*3600,
                'views': 0, 'reactions': 0} for i in range(24)]
     with hub.databases[1].connect() as c:
         c.execute('BEGIN')
@@ -138,8 +154,9 @@ def dashboard(hub, active_slot, *, scope='all'):
             for key in counts: counts[key] += row['tasks'][key]
             accounts.append(row)
     totals['authors'] = len(authors)
-    return {'version': 1, 'scope': scope, 'active_account': active_slot, 'as_of': stamp,
-            'window_start': stamp-WINDOW_SECONDS, 'window_seconds': WINDOW_SECONDS,
+    return {'version': 2, 'scope': scope, 'active_account': active_slot, 'as_of': stamp,
+            'period': 'day', 'timezone': REPORT_TIMEZONE, 'reset_at': day_end,
+            'window_start': day_start, 'window_end': day_end, 'window_seconds': day_end-day_start,
             'accounts': accounts, 'totals': totals, 'tasks': counts, 'series': series,
             'future_records': sum(a['future_records'] for a in accounts)}
 

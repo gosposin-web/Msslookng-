@@ -1344,3 +1344,98 @@ test('A confirmation from a previously selected account cannot delete the curren
  await h.clickAction('confirm-task-delete',{id:'task-1',kind:'task',slot:'1',epoch:'0'});
  assert.equal(h.requests.some(r=>r.options?.method==='DELETE'),false);
 });
+
+
+function dayDashboardFixture(stamp,count=155,extra={}){
+ const start=Math.floor((stamp+10800)/86400)*86400-10800;
+ const data=dashboardFixture();
+ const stats={views:count,authors:count?67:0,reactions:count?22:0,unconfirmed_stories:count?3:0,unconfirmed_reactions:0};
+ return {...data,version:2,period:'day',timezone:'Europe/Moscow',as_of:stamp,window_start:start,window_end:start+86400,reset_at:start+86400,
+  totals:stats,accounts:[{...data.accounts[0],account:{...data.accounts[0].account,phone:'+19995550101'},stats}],
+  series:Array.from({length:24},(_,i)=>({start:start+i*3600,end:start+(i+1)*3600,views:i===Math.floor((stamp-start)/3600)?count:0,reactions:0})),...extra};
+}
+function dayDashboardState(path){return path==='/api/state'?json(optimizedState({dashboard_version:2})):normal(path);}
+
+test('Daily account cards show the phone under username, four metrics and a compact action footer',async()=>{
+ const boundary=Date.UTC(2026,11,15,21)/1000;
+ const h=await harness(path=>path.startsWith('/api/dashboard?')?json(dayDashboardFixture(boundary-3600)):dayDashboardState(path));
+ const html=h.elements['#app'].innerHTML;
+ assert.match(html,/@owner<\/p><p class='dashboard-phone'[^>]*>\+19995550101<\/p>/);
+ assert.match(html,/Статистика за сегодня с 00:00 по Москве/);assert.match(html,/Активность сегодня/);
+ const metrics=html.match(/<dl class='dashboard-account-stats'[^>]*>([\s\S]*?)<\/dl>/)[1];
+ assert.equal((metrics.match(/<dd>/g)||[]).length,4);assert.match(metrics,/Без подтв\./);
+ assert.match(html,/<div class='dashboard-card-footer'><details[\s\S]*data-action='dashboard-account'/);
+ const bad=dayDashboardFixture(boundary-3600);bad.accounts[0].account.phone='<img src=x onerror=bad>';
+ const escaped=await harness(path=>path.startsWith('/api/dashboard?')?json(bad):dayDashboardState(path));
+ assert.doesNotMatch(escaped.elements['#app'].innerHTML,/<img src=x/);assert.match(escaped.elements['#app'].innerHTML,/&lt;img src=x/);
+});
+
+test('Moscow midnight clears yesterday and fetches a fresh day before the thirty-second refresh',async()=>{
+ const end=Date.UTC(2026,11,14,21)/1000;let reads=0,release;
+ const h=await harness((path,count,options)=>{
+  if(path.startsWith('/api/dashboard?')){
+   reads++;if(reads===1)return json(dayDashboardFixture(end-2),200,{ETag:'"yesterday"'});
+   assert.equal(options.headers['If-None-Match'],undefined);
+   return new Promise(resolve=>release=()=>resolve(json(dayDashboardFixture(end,0),200,{ETag:'"today"'})));
+  }return dayDashboardState(path);
+ });
+ h.advance(2000);await h.retry();assert.equal(reads,2);
+ assert.doesNotMatch(h.elements['#app'].innerHTML,/>155</);release();await h.settle();
+ assert.equal(vm.runInContext('dashboardData.totals.views',h.context),0);
+ assert.equal(vm.runInContext('dashboardData.window_start',h.context),end);
+ assert.equal(vm.runInContext('dashboardHour',h.context),0);
+});
+
+test('Returning from a hidden tab after midnight invalidates yesterday without background requests',async()=>{
+ const end=Date.UTC(2026,11,14,21)/1000;let reads=0;
+ const h=await harness(path=>path.startsWith('/api/dashboard?')?json(dayDashboardFixture(reads++===0?end-1:end+60,reads===1?155:0)):dayDashboardState(path));
+ await h.visibility('hidden');h.advance(61000);await h.poll();assert.equal(reads,1);
+ await h.visibility('visible');assert.equal(reads,2);assert.equal(vm.runInContext('dashboardData.totals.views',h.context),0);
+});
+
+test('Midnight refresh respects Retry-After and does not show yesterday while waiting',async()=>{
+ const end=Date.UTC(2026,11,14,21)/1000;let reads=0;
+ const h=await harness(path=>{
+  if(path.startsWith('/api/dashboard?')){reads++;if(reads===1)return json(dayDashboardFixture(end-1));if(reads===2)return json({detail:'Wait'},429,{'Retry-After':'90'});return json(dayDashboardFixture(end+90,0));}
+  return dayDashboardState(path);
+ });
+ await h.clickAction('dashboard-refresh');assert.equal(reads,2);
+ h.advance(1000);await h.retry();assert.equal(reads,2);assert.doesNotMatch(h.elements['#app'].innerHTML,/>155</);
+ h.advance(88000);await h.poll();assert.equal(reads,2);
+ h.advance(1000);await h.poll();assert.equal(reads,3);assert.equal(vm.runInContext('dashboardData.totals.views',h.context),0);
+});
+
+test('A late response from yesterday cannot replace or recache the new day',async()=>{
+ const end=Date.UTC(2026,11,14,21)/1000;let reads=0,release;
+ const h=await harness(path=>{
+  if(path.startsWith('/api/dashboard?')){reads++;if(reads===1)return json(dayDashboardFixture(end-2),200,{ETag:'"old"'});if(reads===2)return new Promise(resolve=>release=resolve);return json(dayDashboardFixture(end,0),200,{ETag:'"new"'});}
+  return dayDashboardState(path);
+ });
+ const refresh=h.clickAction('dashboard-refresh');await h.settle();h.advance(2000);await h.retry();
+ release(json(dayDashboardFixture(end-1),200,{ETag:'"late"'}));await refresh;
+ assert.equal(vm.runInContext('dashboardData.totals.views',h.context),0);
+ assert.equal(vm.runInContext('readCache.get("1:/api/dashboard?scope=all").etag',h.context),'"new"');
+});
+
+
+test('Midnight also honors a server pause returned by the shared state poll',async()=>{
+ const end=Date.UTC(2026,11,14,21)/1000;let reads=0,limited=false;
+ const h=await harness(path=>{
+  if(path==='/api/state'&&limited)return json({detail:'Server pause'},429,{'Retry-After':'60'});
+  if(path.startsWith('/api/dashboard?')){reads++;return json(dayDashboardFixture(reads===1?end-1:end+60,reads===1?155:0));}
+  return dayDashboardState(path);
+ });
+ limited=true;await h.poll();h.advance(1000);await h.retry();assert.equal(reads,1);
+ assert.doesNotMatch(h.elements['#app'].innerHTML,/>155</);
+ limited=false;h.advance(59000);await h.poll();assert.equal(reads,2);
+ assert.equal(vm.runInContext('dashboardData.totals.views',h.context),0);
+});
+
+
+test('A legacy backend shows an explicit phone capability notice instead of a failed refresh instruction',async()=>{
+ const h=await harness(dashboardResponder);
+ assert.match(h.elements['#app'].innerHTML,/Телефон: после обновления/);
+ assert.match(h.elements['#app'].innerHTML,/Номер телефона появится после обновления серверного модуля/);
+ assert.doesNotMatch(h.elements['#app'].innerHTML,/Если номер ещё не загружен, откройте профиль/);
+ assert.match(h.elements['#app'].innerHTML,/Подтверждённая активность за последние 24 часа/);
+});

@@ -365,3 +365,25 @@ async def test_unavailable_target_user_does_not_fail_the_whole_chat(panel,exc):
     protocol.fail=exc
     person={'peer':app.state.gateway.cipher.encrypt(json.dumps({'id':123456,'hash':42}).encode())}
     assert await app.state.gateway.stories(person)==[]
+
+
+def test_self_phone_is_normalized_cached_and_retained_when_profile_ack_omits_it(panel):
+    client,app,protocol=panel;protocol.me.phone='19995550101'
+    assert client.get('/api/account/profile').json()['account']['phone']=='+19995550101'
+    assert client.get('/api/dashboard?scope=account').json()['accounts'][0]['account']['phone']=='+19995550101'
+    protocol.me.phone=None
+    changed=client.post('/api/account/profile/name',json={'first_name':'Новое','last_name':'Био'})
+    assert changed.status_code==200 and changed.json()['account']['phone']=='+19995550101'
+    protocol.me.phone='not-a-phone'
+    assert client.get('/api/account/profile').json()['account']['phone']=='+19995550101'
+
+
+def test_phone_from_regular_self_check_does_not_overwrite_names_or_another_account(panel):
+    client,app,protocol=panel;client.get('/api/account/profile')
+    before=app.state.db.public_account();protocol.me.phone='19995550101';protocol.me.first_name='Changed elsewhere'
+    app.state.gateway.cache_phone(protocol.me)
+    assert app.state.db.public_account()['first_name']==before['first_name']
+    assert app.state.db.public_account()['phone']=='+19995550101'
+    protocol.me.id=99999;protocol.me.phone='19995550102'
+    with pytest.raises(AccountAccessError):app.state.gateway.cache_phone(protocol.me)
+    assert app.state.db.public_account()['phone']=='+19995550101'

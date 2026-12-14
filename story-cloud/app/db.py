@@ -35,7 +35,7 @@ class DB:
                     updated_at INTEGER NOT NULL,
                     about TEXT NOT NULL DEFAULT '', is_premium INTEGER,
                     personal_channel_id TEXT NOT NULL DEFAULT '',personal_channel_title TEXT NOT NULL DEFAULT '',
-                    personal_channel_username TEXT NOT NULL DEFAULT '');
+                    personal_channel_username TEXT NOT NULL DEFAULT '',phone TEXT NOT NULL DEFAULT '');
                 CREATE TABLE IF NOT EXISTS sources (
                     id TEXT PRIMARY KEY, ref TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
                     mode TEXT NOT NULL, max_users INTEGER NOT NULL, created_at INTEGER NOT NULL);
@@ -159,7 +159,7 @@ class DB:
                 'masslook_tasks':{'hidden':'INTEGER NOT NULL DEFAULT 0'},
                 'account_profile':{'about':"TEXT NOT NULL DEFAULT ''",'is_premium':'INTEGER',
                     'personal_channel_id':"TEXT NOT NULL DEFAULT ''",'personal_channel_title':"TEXT NOT NULL DEFAULT ''",
-                    'personal_channel_username':"TEXT NOT NULL DEFAULT ''"},
+                    'personal_channel_username':"TEXT NOT NULL DEFAULT ''",'phone':"TEXT NOT NULL DEFAULT ''"},
                 'reaction_tasks':{'emoji':"TEXT NOT NULL DEFAULT '👍'",'author_policy':"TEXT NOT NULL DEFAULT 'nonpremium'"},
                 'account_safety':{'view_failures':'INTEGER NOT NULL DEFAULT 0','reaction_failures':'INTEGER NOT NULL DEFAULT 0'},
             }
@@ -208,10 +208,11 @@ class DB:
         account = self.account()
         if not account:
             return None
-        profile = self.one('SELECT first_name,last_name,photo_revision,updated_at,about,is_premium,personal_channel_id,personal_channel_title,personal_channel_username,photo IS NOT NULL AS has_avatar FROM account_profile WHERE id=1')
+        profile = self.one('SELECT first_name,last_name,phone,photo_revision,updated_at,about,is_premium,personal_channel_id,personal_channel_title,personal_channel_username,photo IS NOT NULL AS has_avatar FROM account_profile WHERE id=1')
         return {k:account[k] for k in ('user_id','name','username','created_at')} | {
             'first_name':profile['first_name'] if profile else None,
             'last_name':profile['last_name'] if profile else None,
+            'phone':profile['phone'] if profile else '',
             'has_avatar':bool(profile and profile['has_avatar']),
             'photo_revision':profile['photo_revision'] if profile else '',
             'profile_loaded':bool(profile),

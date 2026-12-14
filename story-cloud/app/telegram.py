@@ -186,7 +186,7 @@ class TelegramGateway(AppealGateway):
         self.install_safety_hook(self.client)
         try:
             await self.connect_transport(self.client,bool(proxy))
-            if not for_recovery:await inspect_account(self.client)
+            if not for_recovery:self.cache_phone(await inspect_account(self.client))
         except BaseException:
             await self.close()
             raise
@@ -291,8 +291,8 @@ class TelegramGateway(AppealGateway):
             with self.db.connect() as c:
                 c.execute('INSERT INTO account(id,user_id,name,username,credential,created_at) VALUES(1,?,?,?,?,?)',
                           (str(me.id), display_name(me), me.username, credential, now()))
-                c.execute('INSERT INTO account_profile(id,first_name,last_name,updated_at) VALUES(1,?,?,?)',
-                          (me.first_name or '',me.last_name or '',now()))
+                c.execute('INSERT INTO account_profile(id,first_name,last_name,updated_at,phone) VALUES(1,?,?,?,?)',
+                          (me.first_name or '',me.last_name or '',now(),self.phone_value(me)))
                 c.execute('INSERT INTO events(level,message,created_at) VALUES(?,?,?)',
                           ('info','Аккаунт подключён. Создана отдельная облачная сессия.',now()))
             persisted = True
@@ -313,15 +313,34 @@ class TelegramGateway(AppealGateway):
                 with suppress(Exception):
                     await asyncio.wait_for(desktop_client.disconnect(),timeout=5)
 
+    @staticmethod
+    def phone_value(me):
+        raw=str(getattr(me,'phone',None) or '').strip().removeprefix('+')
+        return '+'+raw if re.fullmatch(r'[0-9]{5,15}',raw) else ''
+
+    def cache_phone(self, me):
+        # Reuse an ordinary self-check response; never add an RPC for dashboard reads.
+        check_profile_guard()
+        phone=self.phone_value(me)
+        if not phone:return
+        account=self.db.account()
+        if not account or str(me.id)!=account['user_id']:
+            raise AccountAccessError('ACCOUNT_MISMATCH','Сессия не соответствует подключённому аккаунту.')
+        self.db.execute('''INSERT INTO account_profile(id,first_name,last_name,updated_at,phone)
+            SELECT 1,?,?,?,? FROM account WHERE id=1 AND user_id=?
+            ON CONFLICT(id) DO UPDATE SET phone=excluded.phone WHERE account_profile.phone<>excluded.phone''',
+            (getattr(me,'first_name',None) or '',getattr(me,'last_name',None) or '',now(),phone,account['user_id']))
+
     def cache_profile(self, me, photo=None, *, replace_photo=False, photo_id=None):
         check_profile_guard()
         if str(me.id) != self.db.account()['user_id']:
             raise AccountAccessError('ACCOUNT_MISMATCH','Сессия не соответствует подключённому аккаунту.')
         with self.db.connect() as c:
             c.execute('UPDATE account SET name=?,username=? WHERE id=1', (display_name(me),me.username))
-            c.execute('''INSERT INTO account_profile(id,first_name,last_name,updated_at) VALUES(1,?,?,?)
-                         ON CONFLICT(id) DO UPDATE SET first_name=excluded.first_name,last_name=excluded.last_name,updated_at=excluded.updated_at''',
-                      (me.first_name or '', me.last_name or '', now()))
+            c.execute('''INSERT INTO account_profile(id,first_name,last_name,updated_at,phone) VALUES(1,?,?,?,?)
+                         ON CONFLICT(id) DO UPDATE SET first_name=excluded.first_name,last_name=excluded.last_name,updated_at=excluded.updated_at,
+                         phone=CASE WHEN excluded.phone<>'' THEN excluded.phone ELSE account_profile.phone END''',
+                      (me.first_name or '', me.last_name or '', now(),self.phone_value(me)))
             if replace_photo:
                 c.execute('UPDATE account_profile SET photo=?,photo_id=?,photo_revision=? WHERE id=1',
                           (photo, photo_id or '', uuid.uuid4().hex))

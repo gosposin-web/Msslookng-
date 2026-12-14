@@ -448,7 +448,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 'max_file_chats':MAX_FILE_CHATS,'task_delete_version':1,
                 'discovery_version':1,'discovery':discovery_state(db),
                 'task_bulk_version':1,'chat_report_version':1,'reaction_report_version':1,
-                'dashboard_version':1,'profile_generator_version':2,'profile_generation':latest_generation(db),
+                'dashboard_version':2,'profile_generator_version':2,'profile_generation':latest_generation(db),
                 'reaction_reason_labels':REACTION_REASONS,
                 'stats':{'people':counts['people'],'active':counts['active'],'views_24h':budget['confirmed']},
                 'view_budget':budget,'reaction_limit_24h':REACTION_LIMIT_24H,'reaction_policy_version':REACTION_POLICY_VERSION,
