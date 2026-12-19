@@ -1,5 +1,7 @@
 import asyncio
 import json
+import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -229,4 +231,165 @@ async def test_save_without_etag_is_not_reported_as_durable(tmp_path):
     with pytest.raises(SnapshotError):
         await store.flush()
     assert store.saved<store.revision
+    await store.client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_preparation_keeps_event_loop_responsive(tmp_path):
+    remote=Remote();c=config(tmp_path/'responsive');db=DB(c.data_dir/'state.sqlite3')
+    store=SnapshotStore(db,c,transport=httpx.MockTransport(remote))
+    assert await store.acquire();store.ready=True
+    started=threading.Event();released=threading.Event();original=store._snapshot_data
+    def slow_backup():
+        started.set()
+        assert released.wait(2),'The event loop could not release checkpoint preparation'
+        return original()
+    store._snapshot_data=slow_backup
+    task=asyncio.create_task(store.flush())
+    try:
+        assert await asyncio.to_thread(started.wait,1)
+        assert not task.done()
+        released.set();await task
+        assert remote.version==1 and store.saved==store.revision
+    finally:
+        released.set()
+        if not task.done():task.cancel()
+        await store.client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_prepared_before_restore_cannot_be_written(tmp_path):
+    remote=Remote();c=config(tmp_path/'generation');db=DB(c.data_dir/'state.sqlite3')
+    store=SnapshotStore(db,c,transport=httpx.MockTransport(remote))
+    assert await store.acquire();store.ready=True
+    entered=threading.Event();released=threading.Event();original=store._snapshot_data
+    def slow_backup():
+        entered.set();assert released.wait(2);return original()
+    store._snapshot_data=slow_backup
+    task=asyncio.create_task(store.flush())
+    try:
+        assert await asyncio.to_thread(entered.wait,1)
+        store.restore_generation+=1;released.set()
+        with pytest.raises(SnapshotError):await task
+        assert remote.version==0 and store.saved==0
+    finally:
+        released.set()
+        if not task.done():task.cancel()
+        await store.client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_lease_renews_while_checkpoint_upload_holds_write_lock(tmp_path,monkeypatch):
+    monkeypatch.setattr('app.snapshot.LEASE_TICK_SECONDS',.005)
+    remote=Remote();entered=asyncio.Event();release=asyncio.Event();renewed=asyncio.Event()
+    lease_calls=0
+    async def transport(request):
+        nonlocal lease_calls
+        if request.url.path=='/internal/lease' and request.method=='POST':
+            lease_calls+=1
+            if lease_calls>1:renewed.set()
+        if request.method=='PUT':entered.set();await release.wait()
+        return remote(request)
+    c=config(tmp_path/'slow-upload');db=DB(c.data_dir/'state.sqlite3')
+    store=SnapshotStore(db,c,transport=httpx.MockTransport(transport))
+    assert await store.acquire();store.ready=True;store.deadline=time.time()+60
+    flush=asyncio.create_task(store.flush());keeper=asyncio.create_task(store._keep_lease(None))
+    try:
+        await asyncio.wait_for(entered.wait(),2)
+        await asyncio.wait_for(renewed.wait(),2)
+        assert not flush.done() and store.ready
+        release.set();await flush
+        assert store.saved==store.revision
+    finally:
+        release.set();keeper.cancel()
+        with pytest.raises(asyncio.CancelledError):await keeper
+        if not flush.done():flush.cancel()
+        await store.client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_same_instance_lease_requests_are_serialized(tmp_path):
+    remote=Remote();inflight=0;maximum=0
+    async def transport(request):
+        nonlocal inflight,maximum
+        inflight+=1;maximum=max(maximum,inflight)
+        await asyncio.sleep(.01)
+        result=remote(request);inflight-=1
+        return result
+    c=config(tmp_path/'lease-race');db=DB(c.data_dir/'state.sqlite3')
+    store=SnapshotStore(db,c,transport=httpx.MockTransport(transport))
+    assert await asyncio.gather(store.acquire(),store.acquire())==[True,True]
+    assert maximum==1
+    await store.client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_write_failure_is_unhealthy_until_durable_ack(tmp_path):
+    remote=Remote();offline=True
+    def transport(request):
+        if request.method=='PUT' and offline:return httpx.Response(503)
+        return remote(request)
+    c=config(tmp_path/'write-error');db=DB(c.data_dir/'state.sqlite3')
+    store=SnapshotStore(db,c,transport=httpx.MockTransport(transport))
+    assert await store.acquire();store.ready=True
+    with pytest.raises(SnapshotError):await store.flush()
+    assert not store.healthy and store.saved<store.revision
+    offline=False;await store.flush()
+    assert store.healthy and store.saved==store.revision
+    await store.client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_run_cancels_lease_keeper_on_shutdown(tmp_path):
+    c=config(tmp_path/'shutdown');db=DB(c.data_dir/'state.sqlite3')
+    store=SnapshotStore(db,c,transport=httpx.MockTransport(Remote()))
+    entered=asyncio.Event();cancelled=asyncio.Event()
+    async def keeper(on_lost):
+        entered.set()
+        try:await asyncio.Event().wait()
+        finally:cancelled.set()
+    store._keep_lease=keeper
+    task=asyncio.create_task(store.run())
+    await entered.wait();task.cancel()
+    with pytest.raises(asyncio.CancelledError):await task
+    assert cancelled.is_set()
+    await store.client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_lost_lease_fences_waiting_checkpoint_and_notifies_once(tmp_path,monkeypatch):
+    monkeypatch.setattr('app.snapshot.LEASE_TICK_SECONDS',.005)
+    remote=Remote();c=config(tmp_path/'lost');db=DB(c.data_dir/'state.sqlite3')
+    store=SnapshotStore(db,c,transport=httpx.MockTransport(remote))
+    assert await store.acquire();store.ready=True;store.deadline=time.time()+60
+    remote.owner='other-instance';lost=asyncio.Event();calls=0
+    async def on_lost():
+        nonlocal calls
+        calls+=1;lost.set()
+    keeper=asyncio.create_task(store._keep_lease(on_lost))
+    try:
+        await asyncio.wait_for(lost.wait(),2)
+        assert not store.ready and not store.healthy and store.deadline==0
+        with pytest.raises(SnapshotError):await store.flush()
+        await store._lost(on_lost)
+        assert calls==1 and remote.version==0
+    finally:
+        keeper.cancel()
+        with pytest.raises(asyncio.CancelledError):await keeper
+        await store.client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_lease_lost_during_upload_does_not_ack_local_barrier(tmp_path):
+    remote=Remote();c=config(tmp_path/'late-ack');db=DB(c.data_dir/'state.sqlite3')
+    store=None
+    async def transport(request):
+        result=remote(request)
+        if request.method=='PUT':await store._lost(None)
+        return result
+    store=SnapshotStore(db,c,transport=httpx.MockTransport(transport))
+    assert await store.acquire();store.ready=True
+    with pytest.raises(SnapshotError):await store.flush()
+    assert remote.version==1 and store.saved==0 and store.last_snapshot is None
+    assert not store.healthy
     await store.client.aclose()

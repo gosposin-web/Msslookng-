@@ -67,7 +67,7 @@ async function selectAccount(value){
  state={...state,account:null,proxy:null,accounts,sources:[],jobs:[],events:[],channels:[],source_imports:[],masslook_tasks:[],job_counts:{},queue_pause:null,view_budget:null,reaction_policy_version:0,task_delete_version:0,max_file_chats:200,discovery_version:0,discovery:null,task_bulk_version:0,chat_report_version:0,profile_generator_version:0,profile_generation:null,reaction_report_version:0,reaction_reason_labels:{},reaction_pacing_version:0,reaction_pacing:null,work_schedule_version:0,work_schedule:null,safety_version:0,account_safety:null,appeal_version:0,account_appeal:null,channel_management_version:0,stats:{people:0,active:0,views_24h:0},cooldown_until:0};
  selected.clear();people=[];totalPeople=0;offset=0;source='';search='';activeOnly=true;jobsShown=40;profileLoading=false;render();
  try{await sync();if(page==='account'){await loadProxies();if(state.account)await refreshProfile();}}
- catch(err){if(err.code!=='ACCOUNT_CHANGED')toast(err.message||'Не удалось загрузить аккаунт. Нажмите «Обновить».');}
+ catch(err){if(!['ACCOUNT_CHANGED','READ_SUPERSEDED'].includes(err.code))toast(err.message||'Не удалось загрузить аккаунт. Нажмите «Обновить».');}
 }
 
 function toast(message){if(!message)return;const el=document.querySelector('#toast');el.textContent=message;el.classList.add('visible');clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove('visible'),6500);}

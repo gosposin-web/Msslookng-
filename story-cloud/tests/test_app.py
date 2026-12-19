@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import logging
 import zipfile
 
 import pytest
@@ -13,6 +14,8 @@ from app.db import DB, now
 from app.main import create_app
 from app.telegram import Page, normalize_chat, authorize_cloud
 from app.worker import Worker
+from app.snapshot import SnapshotStore
+import httpx
 
 
 class FakeGateway:
@@ -430,3 +433,45 @@ def test_own_api_pair_takes_priority_and_public_mode_can_be_disabled(setup):
     config.public_api_defaults=False
     with pytest.raises(TelegramError):
         api_credentials(config)
+
+
+def test_health_reports_checkpoint_write_failure(monkeypatch,tmp_path):
+    class LocalStore(SnapshotStore):
+        def __init__(self,db,cfg):
+            super().__init__(db,cfg,transport=httpx.MockTransport(lambda request:httpx.Response(503)))
+            self.ready=True
+            self.deadline=now()+90
+            self.error='Облачное сохранение не подтверждено.'
+        async def run(self,on_lost=None):
+            await asyncio.Event().wait()
+        async def close(self):
+            await self.client.aclose()
+    monkeypatch.setattr('app.main.SnapshotStore',LocalStore)
+    cfg=Config(tmp_path,'a-long-test-password','a-test-encryption-secret-that-is-long-enough',
+               cookie_secure=False,bridge_secret='test-bridge-secret',snapshot_site_url='https://private.test',snapshot_site_token='test-token')
+    app=create_app(cfg,gateway_factory=FakeGateway,run_worker=False)
+    with TestClient(app) as client:
+        body=client.get('/health').json()
+        assert body['ready'] is False and body['storage_state']=='checkpoint_error'
+        app.state.storage.error=''
+        body=client.get('/health').json()
+        assert body['ready'] is True and body['storage_state']=='ready'
+        app.state.storage.deadline=now()
+        body=client.get('/health').json()
+        assert body['ready'] is False and body['storage_state']=='lease_expired'
+        app.state.storage.ready=False
+        assert client.get('/health').json()['storage_state']=='restoring'
+
+
+def test_import_diagnostic_log_excludes_uploaded_data(setup,caplog):
+    client,db,gateway,worker,cfg=setup
+    login(client)
+    marker=b'PRIVATE_ARCHIVE_CONTENT_MUST_NOT_BE_LOGGED'
+    with caplog.at_level(logging.WARNING,logger='uvicorn.error.story_cloud'):
+        result=client.post('/api/account/tdata',data={'api_id':'12345','api_hash':'a'*32},
+                           files={'file':('account.zip',marker,'application/zip')})
+    assert result.status_code==400 and result.json()['code']=='TDATA_ARCHIVE_INVALID'
+    logs='\n'.join(record.getMessage() for record in caplog.records)
+    assert 'account_import_failed slot=1 code=TDATA_ARCHIVE_INVALID stage=archive_extract' in logs
+    assert marker.decode() not in logs and 'a'*32 not in logs
+    assert db.account() is None and gateway.import_path is None

@@ -353,7 +353,10 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
 
     @app.get('/health')
     def health():
-        return {'ok':True,'service':'story-cloud','ready':not storage or storage.ready,'mode':'free' if config.free_mode else 'standard',
+        healthy=not storage or (storage.ready and storage.healthy)
+        return {'ok':True,'service':'story-cloud','ready':healthy,
+                'storage_state':'ready' if healthy else 'restoring' if not storage.ready else 'checkpoint_error' if storage.error else 'lease_expired',
+                'mode':'free' if config.free_mode else 'standard',
                 'api_mode':'custom' if config.telegram_api_id and config.telegram_api_hash else 'public' if config.public_api_defaults else 'required'}
 
     @app.get('/wake',response_class=Response)
@@ -546,6 +549,8 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
             return error_response(AccountAccessError('TDATA_ARCHIVE_INVALID',str(exc),
                                   'Загрузите ZIP с файлами авторизации вашего Telegram Desktop.'),import_stage=stage)
         except SnapshotError as exc:
+            logging.getLogger('uvicorn.error.story_cloud').warning(
+                'account_import_blocked slot=%s code=STORAGE_UNAVAILABLE stage=%s',db.slot,stage)
             raise HTTPException(503,str(exc)) from None
         except Exception as exc:
             return error_response(exc,import_stage=getattr(gateway,'import_stage','unknown') if stage=='gateway' else stage)
@@ -565,6 +570,9 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
         payload = error.payload()
         if import_stage:
             payload.update(import_diagnostic(exc,error.code,import_stage))
+            logging.getLogger('uvicorn.error.story_cloud').warning(
+                'account_import_failed slot=%s code=%s stage=%s diagnostic_id=%s',
+                db.slot,error.code,import_stage,payload.get('diagnostic_id',''))
         if error.retry_after:
             record_flood_wait(db,error.retry_after)
         status = 429 if error.retry_after else 500 if error.code=='CLIENT_INTERNAL_ERROR' else 400

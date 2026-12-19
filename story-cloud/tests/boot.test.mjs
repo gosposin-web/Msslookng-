@@ -1439,3 +1439,25 @@ test('A legacy backend shows an explicit phone capability notice instead of a fa
  assert.doesNotMatch(h.elements['#app'].innerHTML,/Если номер ещё не загружен, откройте профиль/);
  assert.match(h.elements['#app'].innerHTML,/Подтверждённая активность за последние 24 часа/);
 });
+
+test('Import starting during account selection does not show a false account load error',async()=>{
+ let release;
+ const h=await harness((p,_,o)=>{
+  if(p==='/api/state'&&o.headers['X-Story-Account']==='2')return new Promise(resolve=>release=resolve);
+  if(p==='/api/account/tdata'&&o.method==='POST')return json({ok:true});
+  return normal(p);
+ });
+ const switching=vm.runInContext('selectAccount(2)',h.context);await h.settle();assert(release);
+ await vm.runInContext("api('/api/account/tdata',{method:'POST',body:new FormData()})",h.context);
+ release(json({...emptyState,active_account:2}));await switching;await h.settle();
+ assert.doesNotMatch(h.elements['#toast'].textContent,/Не удалось загрузить аккаунт/);
+ assert.equal(h.requests.filter(r=>r.path==='/api/account/tdata').length,1);
+ assert.equal(vm.runInContext('accountSlot',h.context),2);
+});
+
+test('An actual account selection error is still visible',async()=>{
+ const h=await harness((p,_,o)=>p==='/api/state'&&o.headers['X-Story-Account']==='2'
+  ?json({detail:'Сохранение временно недоступно.'},503):normal(p));
+ await vm.runInContext('selectAccount(2)',h.context);
+ assert.equal(h.elements['#toast'].textContent,'Сохранение временно недоступно.');
+});

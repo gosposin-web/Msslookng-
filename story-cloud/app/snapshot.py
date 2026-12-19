@@ -15,6 +15,9 @@ import httpx
 from .checkpoint_codec import (MAX_DATABASE, MAX_PATCH, MAX_PATCHES, MAX_WIRE,
                                apply_patch, encode_patch, unpack_frames)
 
+LEASE_TICK_SECONDS = 5
+LEASE_RENEW_MARGIN = 70
+
 
 class SnapshotError(RuntimeError):
     pass
@@ -36,6 +39,8 @@ class SnapshotStore:
         self.ready=False
         self.error=''
         self.lock=asyncio.Lock()
+        self.lease_lock=asyncio.Lock()
+        self._loss_notified=False
         self.deadline=0
         self.restore_generation=0
         self.supports_patches=False
@@ -48,6 +53,10 @@ class SnapshotStore:
     def changed(self):
         self.revision+=1
 
+    @property
+    def healthy(self):
+        return self.ready and self.deadline>time.time()+5 and not self.error
+
     async def _request(self,method,path,**kwargs):
         try:
             response=await self.client.request(method,path,**kwargs)
@@ -56,6 +65,10 @@ class SnapshotStore:
         return response
 
     async def acquire(self):
+        async with self.lease_lock:
+            return await self._acquire()
+
+    async def _acquire(self):
         response=await self._request('POST','/internal/lease')
         if response.status_code==409:
             return False
@@ -139,30 +152,52 @@ class SnapshotStore:
         except Exception:
             raise SnapshotError('Сохранение не расшифровано. Проверьте постоянный ключ сервера.') from None
 
+    def _full_payload(self,data):
+        payload=self.cipher.encrypt(zlib.compress(data,level=3))
+        if len(payload)>MAX_WIRE:
+            raise SnapshotError('Сохранение превысило размер облачного хранилища.')
+        return payload
+
+    def _payload(self,data):
+        if self.supports_patches and self.last_snapshot is not None and self.etag and self.patch_count<MAX_PATCHES:
+            patch=encode_patch(self.last_snapshot,data)
+            if patch is not None:
+                candidate=self.cipher.encrypt(zlib.compress(patch,level=3))
+                if len(candidate)<self.base_bytes*0.8 and self.chain_bytes+len(candidate)+9<min(MAX_WIRE,self.base_bytes*4):
+                    return 'PATCH',candidate
+        return 'PUT',self._full_payload(data)
+
+    def _check_generation(self,generation):
+        if not self.ready or self.deadline<=time.time()+5 or generation!=self.restore_generation:
+            raise SnapshotError('Сервер восстанавливает облачное сохранение. Подождите.')
+
     async def flush(self):
+        try:
+            await self._flush()
+        except SnapshotError as exc:
+            if self.error!=str(exc):
+                logging.getLogger('uvicorn.error.story_cloud').warning('storage_checkpoint_unavailable exception=SnapshotError')
+            self.error=str(exc)
+            raise
+
+    async def _flush(self):
         async with self.lock:
-            if not self.ready or self.deadline<=time.time()+5:
-                raise SnapshotError('Сервер восстанавливает облачное сохранение. Подождите.')
+            generation=self.restore_generation
+            self._check_generation(generation)
             if self.saved==self.revision:
+                self.error=''
                 return
             revision=self.revision
-            data=self._snapshot_data()
+            # Backup and encoding must not starve lease renewal or HTTP handlers.
+            # The write lock still serializes all durable barriers.
+            data=await asyncio.to_thread(self._snapshot_data)
+            self._check_generation(generation)
             if data==self.last_snapshot:
                 self.saved=revision
+                self.error=''
                 return
-            method='PUT'
-            payload=None
-            if self.supports_patches and self.last_snapshot is not None and self.etag and self.patch_count<MAX_PATCHES:
-                patch=encode_patch(self.last_snapshot,data)
-                if patch is not None:
-                    candidate=self.cipher.encrypt(zlib.compress(patch,level=3))
-                    if len(candidate)<self.base_bytes*0.8 and self.chain_bytes+len(candidate)+9<min(MAX_WIRE,self.base_bytes*4):
-                        payload=candidate
-                        method='PATCH'
-            if payload is None:
-                payload=self.cipher.encrypt(zlib.compress(data,level=3))
-            if len(payload)>MAX_WIRE:
-                raise SnapshotError('Сохранение превысило размер облачного хранилища.')
+            method,payload=await asyncio.to_thread(self._payload,data)
+            self._check_generation(generation)
             headers={'Content-Type':'application/octet-stream'}
             headers['If-Match' if self.etag else 'If-None-Match']=self.etag or '*'
             if method=='PATCH':
@@ -172,9 +207,8 @@ class SnapshotStore:
                 # The rejected append did not commit; the same ETag safely guards
                 # a compact full checkpoint if the server's chain bound was hit.
                 method='PUT'
-                payload=self.cipher.encrypt(zlib.compress(data,level=3))
-                if len(payload)>MAX_WIRE:
-                    raise SnapshotError('Сохранение превысило размер облачного хранилища.')
+                payload=await asyncio.to_thread(self._full_payload,data)
+                self._check_generation(generation)
                 headers.pop('X-Story-Snapshot-Codec',None)
                 response=await self._request(method,'/internal/snapshot',content=payload,headers=headers)
             if response.status_code in (409,412):
@@ -184,6 +218,7 @@ class SnapshotStore:
                 raise SnapshotError('Облачное сохранение не подтверждено. Новые просмотры приостановлены.')
             if not response.headers.get('etag'):
                 raise SnapshotError('Хранилище не подтвердило версию сохранения. Повторяем запись.')
+            self._check_generation(generation)
             self.etag=response.headers['etag']
             self.last_snapshot=data
             if method=='PATCH':
@@ -196,8 +231,43 @@ class SnapshotStore:
             self.saved=revision
             self.error=''
 
+    async def _lost(self,on_lost):
+        self.ready=False
+        self.deadline=0
+        if not self._loss_notified:
+            self._loss_notified=True
+            if on_lost:
+                with suppress(Exception):
+                    await on_lost()
+
+    async def _keep_lease(self,on_lost):
+        while True:
+            await asyncio.sleep(LEASE_TICK_SECONDS)
+            if not self.ready or self.deadline>time.time()+LEASE_RENEW_MARGIN:
+                continue
+            try:
+                if not await self.acquire():
+                    self.error='Предыдущий экземпляр сервера завершает работу.'
+                    await self._lost(on_lost)
+            except SnapshotError as exc:
+                self.error=str(exc)
+                if self.deadline<=time.time()+10:
+                    await self._lost(on_lost)
+            except Exception as exc:
+                logging.getLogger('story_cloud.storage').error('lease_renewal_failed exception=%s',type(exc).__name__)
+                self.error='Облачное сохранение временно недоступно. Повторяем подключение.'
+                await self._lost(on_lost)
+
     async def run(self,on_lost=None):
-        renewed=0
+        keeper=asyncio.create_task(self._keep_lease(on_lost))
+        try:
+            await self._run(on_lost)
+        finally:
+            keeper.cancel()
+            with suppress(asyncio.CancelledError):
+                await keeper
+
+    async def _run(self,on_lost):
         while True:
             try:
                 if not self.ready:
@@ -207,33 +277,19 @@ class SnapshotStore:
                         continue
                     await self.restore()
                     self.ready=True
+                    self._loss_notified=False
                     self.changed()
-                    renewed=time.time()
-                if time.time()-renewed>=20:
-                    if not await self.acquire():
-                        self.ready=False
-                        if on_lost:
-                            with suppress(Exception):
-                                await on_lost()
-                        continue
-                    renewed=time.time()
                 await self.flush()
             except asyncio.CancelledError:
                 raise
             except SnapshotError as exc:
                 self.error=str(exc)
-                if self.deadline<=time.time()+10:
-                    self.ready=False
-                    if on_lost:
-                        with suppress(Exception):
-                            await on_lost()
+                if not self.ready or self.deadline<=time.time()+10:
+                    await self._lost(on_lost)
             except Exception as exc:
                 logging.getLogger('story_cloud.storage').error('snapshot_cycle_failed exception=%s',type(exc).__name__)
                 self.error='Облачное сохранение временно недоступно. Повторяем подключение.'
-                self.ready=False
-                if on_lost:
-                    with suppress(Exception):
-                        await on_lost()
+                await self._lost(on_lost)
             await asyncio.sleep(2)
 
     async def close(self):
