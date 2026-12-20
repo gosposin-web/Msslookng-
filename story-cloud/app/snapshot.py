@@ -38,7 +38,7 @@ class SnapshotStore:
         self.etag=None
         self.ready=False
         self.error=''
-        self.lock=asyncio.Lock()
+        self._pending_write=None
         self.lease_lock=asyncio.Lock()
         self._loss_notified=False
         self.deadline=0
@@ -111,6 +111,8 @@ class SnapshotStore:
         return data
 
     async def restore(self):
+        # A cancelled caller may have left a conditional upload in progress.
+        await self._drain_write()
         response=await self._request('GET','/internal/snapshot')
         self.supports_patches=response.headers.get('X-Story-Snapshot-Codec')=='sqlite-pages-v1'
         if response.status_code==404:
@@ -172,24 +174,42 @@ class SnapshotStore:
             raise SnapshotError('Сервер восстанавливает облачное сохранение. Подождите.')
 
     async def flush(self):
-        try:
-            await self._flush()
-        except SnapshotError as exc:
-            if self.error!=str(exc):
-                logging.getLogger('uvicorn.error.story_cloud').warning('storage_checkpoint_unavailable exception=SnapshotError')
-            self.error=str(exc)
-            raise
-
-    async def _flush(self):
-        async with self.lock:
-            generation=self.restore_generation
+        generation,target=self.restore_generation,self.revision
+        self._check_generation(generation)
+        if self.saved==target:
+            self.error=''
+            return
+        while self.saved<target:
+            # Only the store owns the upload. Cancelling a waiter must stop its
+            # operation immediately, without discarding the new remote ETag.
+            pending=self._pending_write
+            if pending is None or pending.done():
+                pending=asyncio.create_task(self._flush(generation))
+                self._pending_write=pending
+                pending.add_done_callback(self._write_finished)
+            await asyncio.shield(pending)
             self._check_generation(generation)
-            if self.saved==self.revision:
-                self.error=''
-                return
+
+    def _write_finished(self,task):
+        if self._pending_write is task:
+            self._pending_write=None
+        # Observe errors even if all waiters have already timed out.
+        if not task.cancelled():
+            error=task.exception()
+            if error and not isinstance(error,SnapshotError):
+                logging.getLogger('story_cloud.storage').error('checkpoint_write_failed exception=%s',type(error).__name__)
+
+    async def _drain_write(self):
+        pending=self._pending_write
+        if pending is not None:
+            with suppress(SnapshotError):
+                await asyncio.shield(pending)
+
+    async def _flush(self,generation):
+        try:
+            self._check_generation(generation)
             revision=self.revision
             # Backup and encoding must not starve lease renewal or HTTP handlers.
-            # The write lock still serializes all durable barriers.
             data=await asyncio.to_thread(self._snapshot_data)
             self._check_generation(generation)
             if data==self.last_snapshot:
@@ -211,6 +231,7 @@ class SnapshotStore:
                 self._check_generation(generation)
                 headers.pop('X-Story-Snapshot-Codec',None)
                 response=await self._request(method,'/internal/snapshot',content=payload,headers=headers)
+            self._check_generation(generation)
             if response.status_code in (409,412):
                 self.ready=False
                 raise SnapshotError('Сохранение занято другим экземпляром сервера. Задания приостановлены.')
@@ -218,7 +239,6 @@ class SnapshotStore:
                 raise SnapshotError('Облачное сохранение не подтверждено. Новые просмотры приостановлены.')
             if not response.headers.get('etag'):
                 raise SnapshotError('Хранилище не подтвердило версию сохранения. Повторяем запись.')
-            self._check_generation(generation)
             self.etag=response.headers['etag']
             self.last_snapshot=data
             if method=='PATCH':
@@ -230,6 +250,12 @@ class SnapshotStore:
             self.supports_patches=response.headers.get('X-Story-Snapshot-Codec')=='sqlite-pages-v1'
             self.saved=revision
             self.error=''
+        except SnapshotError as exc:
+            if generation==self.restore_generation:
+                if self.error!=str(exc):
+                    logging.getLogger('uvicorn.error.story_cloud').warning('storage_checkpoint_unavailable exception=SnapshotError')
+                self.error=str(exc)
+            raise
 
     async def _lost(self,on_lost):
         self.ready=False
@@ -293,6 +319,7 @@ class SnapshotStore:
             await asyncio.sleep(2)
 
     async def close(self):
+        await self._drain_write()
         if self.ready:
             with suppress(SnapshotError):
                 await self.flush()

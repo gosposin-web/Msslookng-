@@ -177,6 +177,64 @@ class Storage:
         self.revision += 1
 
 
+@pytest.mark.asyncio
+async def test_panel_reader_reuses_one_handle_and_sees_commits_and_restores(tmp_path, monkeypatch):
+    hub = AccountHub(tmp_path / 'state.sqlite3', None, Gateway, Worker, Storage)
+    first, last = hub.databases[1], hub.databases[30]
+    add_account(first, 90001)
+    add_account(last, 90030)
+    original, opens = sqlite3.connect, []
+
+    def track(*args, **kwargs):
+        opens.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, 'connect', track)
+    try:
+        before = hub.storage.revision
+        assert [row['slot'] for row in hub.public_accounts()] == [1, 30]
+        assert last.account()['user_id'] == '90030'
+        assert len(opens) == 1 and hub.storage.revision == before
+        assert not hub._reader.connection.in_transaction
+        with pytest.raises(sqlite3.OperationalError, match='readonly'):
+            hub._reader.connection.execute('DELETE FROM account')
+        backup = original(':memory:')
+        try:
+            with first.connect() as conn:
+                conn.backup(backup)
+            last.execute("UPDATE account SET name='new name'")
+            assert hub.storage.revision == before + 1
+            assert last.account()['name'] == 'new name'
+            assert first.account()['name'] == 'Synthetic account'
+            with first.connect() as conn:
+                backup.backup(conn)
+            assert last.account()['name'] == 'Synthetic account'
+        finally:
+            backup.close()
+        await hub.close()
+        assert hub._reader.connection is None
+        assert last.account()['user_id'] == '90030'
+    finally:
+        await hub.close()
+
+
+@pytest.mark.asyncio
+async def test_parallel_panel_reads_do_not_switch_slots_or_wait_on_busy_reader(tmp_path):
+    hub = AccountHub(tmp_path / 'state.sqlite3', None, Gateway, Worker)
+    try:
+        for slot in (1, 30):
+            add_account(hub.databases[slot], 90000 + slot)
+        def read(slot):
+            return hub.databases[slot].one('SELECT user_id FROM account WHERE id=?', (1,))['user_id']
+        with hub._reader.lock:
+            assert await asyncio.wait_for(asyncio.to_thread(read, 30), 2) == '90030'
+        slots = [1, 30] * 8
+        results = await asyncio.gather(*(asyncio.to_thread(read, slot) for slot in slots))
+        assert results == [str(90000 + slot) for slot in slots]
+    finally:
+        await hub.close()
+
+
 def test_context_switch_keeps_workers_and_mutable_fields_isolated(tmp_path):
     hub = AccountHub(tmp_path / 'state.sqlite3', None, Gateway, Worker, Storage)
     db, gateway = hub.proxy('databases'), hub.proxy('gateways')

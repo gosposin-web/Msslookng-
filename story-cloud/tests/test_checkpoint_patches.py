@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import random
 import struct
@@ -61,6 +62,98 @@ async def start(tmp_path, remote):
     store.ready = True
     await store.flush()
     return db, store
+
+
+def hold_first_patch_ack(store):
+    accepted, release = asyncio.Event(), asyncio.Event()
+    request = store._request
+
+    async def delayed(method, *args, **kwargs):
+        response = await request(method, *args, **kwargs)
+        if method == 'PATCH' and not accepted.is_set():
+            accepted.set()
+            await release.wait()
+        return response
+
+    store._request = delayed
+    return accepted, release
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiter_does_not_lose_etag_or_ack_a_later_revision(tmp_path):
+    remote = PageRemote()
+    db, store = await start(tmp_path, remote)
+    accepted, release = hold_first_patch_ack(store)
+    db.event('first')
+    first = asyncio.create_task(store.flush())
+    try:
+        await asyncio.wait_for(accepted.wait(), 2)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first, 1)
+        assert store.saved < store.revision and store.etag != remote.etag
+        db.event('second')
+        waiters = [asyncio.create_task(store.flush()) for _ in range(3)]
+        await asyncio.sleep(0)
+        assert all(not task.done() for task in waiters)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*waiters), 3)
+        assert [method for method, _ in remote.uploads] == ['PUT', 'PATCH', 'PATCH']
+        assert store.healthy and store.saved == store.revision and store.etag == remote.etag
+        await store.restore()
+        assert [r['message'] for r in db.all('SELECT message FROM events ORDER BY rowid')] == ['first', 'second']
+    finally:
+        release.set()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_real_conflict_still_blocks_waiters_after_first_caller_cancels(tmp_path):
+    remote = PageRemote()
+    db, store = await start(tmp_path, remote)
+    saved = store.saved, store.etag, store.last_snapshot
+    remote.reject_patch = 412
+    rejected, release = hold_first_patch_ack(store)
+    db.event('not acknowledged')
+    first = asyncio.create_task(store.flush())
+    try:
+        await asyncio.wait_for(rejected.wait(), 2)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        second = asyncio.create_task(store.flush())
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(SnapshotError):
+            await asyncio.wait_for(second, 2)
+        assert not store.ready and not store.healthy
+        assert (store.saved, store.etag, store.last_snapshot) == saved
+        assert len(remote.uploads) == 2
+    finally:
+        release.set()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_close_waits_for_detached_patch_before_releasing_lease(tmp_path):
+    remote = PageRemote()
+    db, store = await start(tmp_path, remote)
+    accepted, release = hold_first_patch_ack(store)
+    db.event('saved before shutdown')
+    first = asyncio.create_task(store.flush())
+    try:
+        await asyncio.wait_for(accepted.wait(), 2)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        closing = asyncio.create_task(store.close())
+        await asyncio.sleep(0)
+        assert not closing.done() and remote.owner == store.owner
+    finally:
+        release.set()
+    await asyncio.wait_for(closing, 3)
+    assert store.saved == store.revision and store.etag == remote.etag
+    assert len(remote.uploads) == 2 and not remote.owner and store.client.is_closed
 
 
 @pytest.mark.asyncio

@@ -28,6 +28,21 @@ STORY_BATCH_SIZE = 1
 SCAN_PAGE_SIZE = 100
 READ_QUANTUM_STEPS = 12
 READ_QUANTUM_SECONDS = 3
+STEP_DEADLINE_SECONDS = 45
+
+
+def _failure_location(exc):
+    """Keep only an application module and line, never text, locals or paths."""
+    # asyncio.timeout wraps cancellation, whose traceback holds the actual wait.
+    original=exc.__cause__ if isinstance(exc.__cause__,asyncio.CancelledError) else exc
+    tb=original.__traceback__
+    location='unknown'
+    while tb is not None:
+        module=tb.tb_frame.f_globals.get('__name__')
+        if module in ('app.worker','app.snapshot','app.telegram','app.db','app.accounts','app.discovery'):
+            location=f'{module.split(".")[-1]}:{tb.tb_lineno}'
+        tb=tb.tb_next
+    return location
 
 
 class Worker:
@@ -108,6 +123,7 @@ class Worker:
             return
         job['_restore_generation']=getattr(self.storage,'restore_generation',0)
         measured_at=time.perf_counter()
+        step_timer=None
         try:
             if self.storage:
                 await self.storage.flush()
@@ -120,7 +136,7 @@ class Worker:
                 self.ensure_snapshot(job)
                 self.db.execute('UPDATE jobs SET metrics_started_at=?,metrics_base_checked=checked '
                                 'WHERE id=? AND metrics_started_at=0',(now(),job_id))
-                async with asyncio.timeout(45):
+                async with asyncio.timeout(STEP_DEADLINE_SECONDS) as step_timer:
                     action = {'scan':self.scan,'masslook':self.masslook,'view':self.view,
                               'people_import':self.import_people,'channel_posts':self.channel_posts}.get(job['kind'])
                     if not action:
@@ -180,9 +196,19 @@ class Worker:
                 return
             retries = job['retries']+1
             if self.db.running(job_id):
-                self.db.update_job(job_id,status='waiting' if retries<=3 else 'failed',
+                status='waiting' if retries<=3 else 'failed'
+                expired=isinstance(exc,TimeoutError) and step_timer is not None and step_timer.expired()
+                code=('STEP_DEADLINE' if expired else 'IO_TIMEOUT' if isinstance(exc,TimeoutError)
+                      else 'CONNECTION_FAILED' if isinstance(exc,ConnectionError) else 'IO_ERROR')
+                message=(f'Сервер не успел завершить шаг за {STEP_DEADLINE_SECONDS} секунд. '+
+                         ('Повторим автоматически.' if status=='waiting' else 'Попытки исчерпаны.')
+                         if expired else friendly_error(exc))
+                self.db.update_job(job_id,status=status,
                                    retries=retries,next_run=now()+min(300,15*2**retries),
-                                   message=friendly_error(exc))
+                                   message=message)
+                logging.getLogger('story_cloud.worker').warning(
+                    'job_interrupted code=%s status=%s attempt=%s location=%s',
+                    code,status,retries,_failure_location(exc))
         except Exception as exc:
             error=account_error(exc)
             if error.retry_after:
@@ -201,7 +227,8 @@ class Worker:
                 message = str(error) if error.code=='CLIENT_INTERNAL_ERROR' else friendly_error(exc)
                 self.db.update_job(job_id,status='failed',message=message)
                 self.db.event(message,job_id,'error')
-                logging.getLogger('story_cloud.worker').warning('job_failed kind=%s exception=%s code=%s',job['kind'],type(exc).__name__,error.code)
+                logging.getLogger('story_cloud.worker').warning('job_failed kind=%s exception=%s code=%s location=%s',
+                    job['kind'],type(exc).__name__,error.code,_failure_location(exc))
         finally:
             if not self.storage or (getattr(self.storage,'ready',True) and
                     job['_restore_generation']==getattr(self.storage,'restore_generation',0)):

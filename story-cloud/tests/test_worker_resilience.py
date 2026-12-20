@@ -78,6 +78,46 @@ async def test_network_failure_has_bounded_retries(setup):
 
 
 @pytest.mark.asyncio
+async def test_step_deadline_is_visible_and_does_not_blame_telegram(setup,monkeypatch,caplog):
+    _,db,gateway,worker,config=setup
+    account(db,config);source(db)
+    jid=db.create_job('masslook',{'phase':'gather','note':'private-synthetic-input'},'source')
+    async def stalled_read(*args):
+        await asyncio.Event().wait()
+    real_timeout=asyncio.timeout
+    def short_timeout(seconds):
+        assert seconds==45
+        return real_timeout(0.01)
+    monkeypatch.setattr(gateway,'gather',stalled_read)
+    monkeypatch.setattr('app.worker.asyncio.timeout',short_timeout)
+    for attempt in range(1,5):
+        assert await tick(db,worker)==jid
+        row=db.job(jid)
+        assert row['status']==('waiting' if attempt<4 else 'failed')
+        assert row['retries']==attempt and row['viewed']==0
+        assert '45' in row['message'] and 'Telegram' not in row['message']
+    logs=[r.getMessage() for r in caplog.records if 'code=STEP_DEADLINE' in r.getMessage()]
+    assert logs and 'attempt=4' in logs[-1] and 'status=failed' in logs[-1]
+    assert 'location=worker:' in logs[-1]
+    assert all(value not in caplog.text for value in ('private-synthetic-input','@test_group',jid))
+    assert gateway.calls==[] and gateway.reactions==[]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error,code',[(ValueError,'CLIENT_INTERNAL_ERROR'),(TimeoutError,'IO_TIMEOUT')])
+async def test_worker_diagnostic_omits_raw_error_and_source(setup,caplog,error,code):
+    _,db,gateway,worker,config=setup
+    account(db,config);source(db)
+    jid=db.create_job('masslook',{'phase':'gather'},'source')
+    gateway.fail=error('SYNTHETIC-PRIVATE-DETAIL')
+    await tick(db,worker)
+    assert 'code='+code in caplog.text and 'location=worker:' in caplog.text
+    assert all(value not in caplog.text for value in ('SYNTHETIC-PRIVATE-DETAIL','@test_group',jid))
+    assert 'STEP_DEADLINE' not in caplog.text
+    assert db.job(jid)['status']==('failed' if error is ValueError else 'waiting')
+
+
+@pytest.mark.asyncio
 async def test_worker_survives_a_temporary_claim_database_error(setup,monkeypatch):
     _,db,gateway,worker,config=setup
     account(db,config);source(db)

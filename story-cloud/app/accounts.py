@@ -2,6 +2,7 @@
 import asyncio
 import re
 import sqlite3
+import threading
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -93,9 +94,45 @@ class ScopedConnection(sqlite3.Connection):
         return super().executescript(scoped_sql(sql, self.slot))
 
 
+class _ReadConnection:
+    """One read-only SQLite handle per hub, never a cache of query results."""
+    def __init__(self, path):
+        self.uri = Path(path).resolve().as_uri() + '?mode=ro'
+        self.lock = threading.Lock()
+        self.connection = None
+
+    def read(self, slot, sql, params):
+        # A busy panel request must not make the event loop wait on its lock.
+        if not self.lock.acquire(blocking=False):
+            return None
+        try:
+            if self.connection is None:
+                conn = sqlite3.connect(self.uri, uri=True, timeout=10,
+                                       check_same_thread=False, isolation_level=None)
+                conn.row_factory = sqlite3.Row
+                conn.execute('PRAGMA query_only=ON')
+                self.connection = conn
+            # No mutable slot on this connection. Exhaust the cursor before
+            # releasing the lock so the next SELECT sees new commits.
+            cursor = self.connection.execute(scoped_sql(sql, slot), params)
+            try:
+                return [dict(row) for row in cursor.fetchall()]
+            finally:
+                cursor.close()
+        finally:
+            self.lock.release()
+
+    def close(self):
+        with self.lock:
+            if self.connection is not None:
+                self.connection.close()
+                self.connection = None
+
+
 class AccountDB(DB):
     def __init__(self, path: Path, slot=1, *, schema_ready=False):
         self.slot = account_slot(slot)
+        self._reader = None
         if schema_ready:
             # The root initialized every account namespace on this same file.
             self.path = Path(path)
@@ -111,6 +148,13 @@ class AccountDB(DB):
             # Also runs after restoring an older single-account checkpoint.
             for slot in range(2, MAX_ACCOUNTS + 1):
                 AccountDB(self.path, slot)
+
+    def all(self, sql, params=()):
+        if self._reader is not None and sql.lstrip()[:6].upper() == 'SELECT':
+            rows = self._reader.read(self.slot, sql, params)
+            if rows is not None:
+                return rows
+        return super().all(sql, params)
 
     @contextmanager
     def connect(self):
@@ -136,6 +180,9 @@ class AccountHub:
         root = AccountDB(Path(path), 1)
         self.databases = {1: root}
         self.databases.update({slot: AccountDB(Path(path), slot, schema_ready=True) for slot in range(2, MAX_ACCOUNTS + 1)})
+        self._reader = _ReadConnection(root.path)
+        for db in self.databases.values():
+            db._reader = self._reader
         self.storage = storage_factory(root) if storage_factory else None
         if self.storage:
             for db in self.databases.values():
@@ -171,7 +218,10 @@ class AccountHub:
         return next((account for account in self.public_accounts() if account['user_id'] == str(user_id)), None)
 
     async def close(self):
-        await asyncio.gather(*(gateway.close() for gateway in self.gateways.values()))
+        try:
+            await asyncio.gather(*(gateway.close() for gateway in self.gateways.values()))
+        finally:
+            self._reader.close()
 
     def proxy(self, collection):
         if collection not in ('databases', 'gateways', 'workers'):
