@@ -635,7 +635,7 @@ test('User import queue shows its progress and escaped per-user failures',async(
  const h=await harness(normal);
  const html=vm.runInContext(`jobCard({id:'import-job',kind:'people_import',status:'paused',total:200,processed:40,collected:32,checked:32,found:12,added:20,rejected:7,duplicate_users:1,created_at:1800000000,import_errors:[{ref:'@missing_user',message:'<script>bad</script>'}]})`,h.context);
  assert.match(html,/Добавление пользователей/);assert.match(html,/Обработано 40 из 200/);
- assert.match(html,/С историями: 12/);assert.match(html,/width:20%/);
+ assert.match(html,/С историями: 12/);assert.match(html,/max="200" value="40"/);assert.match(html,/>20%<\/strong>/);
  assert.match(html,/Причины пропуска \(7\)/);assert.match(html,/&lt;script&gt;/);
  assert.doesNotMatch(html,/<script>/);assert.match(html,/data-action='job-resume'/);
 });
@@ -1548,4 +1548,78 @@ test('Only known anime and legacy preview paths are used for generated profile i
  assert(html.includes(preview+'?account=1'));
  const foreign=vm.runInContext('generatorReport('+JSON.stringify(generatedProfile('test',{avatar_url:'https://example.test'+preview}))+')',h.context);
  assert.doesNotMatch(foreign,/<img/);
+});
+
+test('Progress reads stay on one operation, update a real step and end after a single POST',async()=>{
+ let release;
+ const h=await harness((path,count,options)=>{
+  if(path==='/api/state')return json(zavodTwoState(1,{progress_version:1}));
+  if(path==='/api/account/profile/generate')return new Promise(resolve=>release=()=>resolve(json({generation:generatedProfile()})));
+  if(path==='/api/account/progress')return json({active_account:1,progress:{position:4,total:9,label:'Свободный username <b>тест</b>'}});
+  return zavodTwoResponder(path,count,options);
+ });
+ await h.clickAction('go-account');
+ const node=h.elements['#generator-progress']={innerHTML:'',isConnected:true};
+ const work=h.clickAction('generate-profile');await h.settle();
+ assert.match(h.elements['#dialog'].innerHTML,/generator-progress[\s\S]*<progress/);
+ const post=h.requests.find(q=>q.path==='/api/account/profile/generate');
+ const key=post.options.headers['X-Story-Operation'];assert.match(key,/^[a-f0-9]{32}$/);
+ await h.retry();
+ const read=h.requests.find(q=>q.path==='/api/account/progress');
+ assert.equal(read.options.headers['X-Story-Operation'],key);
+ assert.equal(read.options.headers['X-Story-Account'],'1');assert.equal(read.options.cache,'no-store');
+ assert.match(node.innerHTML,/Этап 4 из 9/);assert.match(node.innerHTML,/max="9" value="3"/);
+ assert.match(node.innerHTML,/&lt;b&gt;/);assert.doesNotMatch(node.innerHTML,/<b>/);
+ release();await work;
+ assert.match(h.elements['#dialog'].innerHTML,/Подтверждено изменений[\s\S]*4 из 4/);
+ assert.equal(h.requests.filter(q=>q.options.method==='POST').length,1);
+ assert.equal([...h.timers.values()].filter(t=>[550,1400,6000].includes(t.delay)).length,0);
+});
+
+test('A closed generator never replaces the next dialog and partial success is not a full bar',async()=>{
+ let release,late;
+ const h=await harness((path,count,options)=>{
+  if(path==='/api/state')return json(zavodTwoState(1,{progress_version:1}));
+  if(path==='/api/account/profile/generate')return new Promise(resolve=>release=()=>resolve(json({generation:generatedProfile()})));
+  if(path==='/api/account/progress')return new Promise(resolve=>late=()=>resolve(json({active_account:1,progress:{label:'Поздно',position:3,total:9}})));
+  return zavodTwoResponder(path,count,options);
+ });
+ await h.clickAction('go-account');
+ const node=h.elements['#generator-progress']={innerHTML:'',isConnected:true};
+ const work=h.clickAction('generate-profile');await h.settle();
+ const pending=h.retry();await h.settle();
+ vm.runInContext("showDialog('Другое окно')",h.context);
+ release();await work;late();await pending;
+ assert.doesNotMatch(node.innerHTML,/Поздно/);assert.match(h.elements['#dialog'].innerHTML,/Другое окно/);
+ const html=vm.runInContext("generatorReport({status:'partial',steps:{about:{status:'done'},name:{status:'uncertain'}}})",h.context);
+ assert.match(html,/max="4" value="1"/);assert.match(html,/1 из 4/);
+});
+
+test('Budget meters use the server values, cap overflow and do not estimate unknown work',async()=>{
+ const h=await harness(normal);
+ const snapshot=optimizedState({discovery:{settings:{hour_limit:300,day_limit:2500,cache_seconds:120},hour_used:163,day_used:1500},
+  account_safety:{reactions_enabled:true},reaction_pacing_version:1,reaction_pacing:{settings:{minute_limit:1,hour_limit:7},hour_used:8,minute_used:0,day_used:17,day_limit:777,effective_interval:10}});
+ const html=vm.runInContext('state='+JSON.stringify(snapshot)+';discoveryPanel()+reactionPacingPanel()',h.context);
+ for(const [max,val] of [[300,163],[2500,1500],[1,0],[7,7],[777,17]])assert(html.includes('max="'+max+'" value="'+val+'"'));
+ assert.match(html,/quota-meter full/);
+ const busy=vm.runInContext("activityBar('Ждём ответ')",h.context);
+ assert.match(busy,/<progress/);assert.doesNotMatch(busy,/value=|%/);
+ assert.equal(vm.runInContext("jobProgress('Стоп',0,0,'paused')",h.context),'');
+});
+
+test('A slow import reports its own account step, hides the bar on failure and never retries the import',async()=>{
+ let stop,notice;
+ const h=await harness((path,count,options)=>{
+  if(path==='/api/state')return json(zavodTwoState(1,{progress_version:1}));
+  if(path==='/api/account/tdata')return new Promise(resolve=>stop=()=>resolve(json({detail:'Проверка остановлена'},409)));
+  if(path==='/api/account/progress')return json({active_account:1,progress:{position:3,total:8,label:'Проверяем содержимое архива'}});
+  return zavodTwoResponder(path,count,options);
+ });
+ h.context.document.body.appendChild=el=>notice=el;
+ const promise=vm.runInContext("api('/api/account/tdata',{method:'POST',body:new FormData()}).catch(e=>e.message)",h.context);
+ await h.retry();
+ assert.match(notice.innerHTML,/Этап 3 из 8/);
+ stop();assert.equal(await promise,'Проверка остановлена');
+ assert(notice.removed);assert.equal(h.requests.filter(q=>q.path==='/api/account/tdata').length,1);
+ assert.equal(vm.runInContext('accountWrites',h.context),0);
 });

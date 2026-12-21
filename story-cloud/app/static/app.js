@@ -73,6 +73,103 @@ async function selectAccount(value){
 
 function toast(message){if(!message)return;const el=document.querySelector('#toast');el.textContent=message;el.classList.add('visible');clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove('visible'),6500);}
 function online(){if(server&&authenticated)return true;toast(server?'Войдите в панель.':'Сервер Telegram ещё не запущен. Сейчас доступен просмотр интерфейса.');return false;}
+// An operation without a known denominator stays indeterminate. A step
+// number means work in progress, not the percentage of time elapsed.
+function progressTrack(label,done,total,mode='',position=0){
+ const known=Number.isFinite(done)&&Number.isFinite(total)&&total>0;
+ const value=known?Math.min(total,Math.max(0,done)):0;
+ const stage=position&&known?' style="--segment:'+(100/total)+'%;--offset:'+(100*value/total)+'%"':'';
+ return `<span class="work-track ${mode}${known?'':' unknown'}"${stage}><progress aria-label="${esc(label)}"${known?` max="${total}" value="${value}"`:''}></progress></span>`;
+}
+function activityBar(label,done,total,caption='',mode='',position=0){
+ return `<span class="work-progress"><span class="work-caption"><span>${esc(label)}</span>${caption?`<strong>${esc(caption)}</strong>`:''}</span>${progressTrack(label,done,total,mode,position)}</span>`;
+}
+function stepBar(label,position,total){
+ return activityBar(label,position-1,total,'Этап '+position+' из '+total,'stepped',position);
+}
+function jobProgress(label,done,total,status){
+ if(!total||!Number.isFinite(done))return status==='running'?activityBar(label):'';
+ const percent=Math.max(0,Math.min(100,Math.floor(done/total*100)));
+ return activityBar(label,done,total,percent+'%');
+}
+function quotaMeter(label,used,limit){
+ return limit>0?progressTrack(label,Number(used)||0,limit,'quota-meter'+(used>=limit?' full':'')):'';
+}
+const stagedOperations={
+ '/api/account/profile/generate':'Подготавливаем профиль',
+ '/api/account/channels':'Проверяем параметры канала',
+ '/api/account/tdata':'Загружаем архив'
+};
+function operationLabel(path,writing){
+ if(stagedOperations[path])return stagedOperations[path];
+ if(path==='/api/reports/chats.csv')return 'Готовим отчёт';
+ if(path.startsWith('/api/proxies?'))return 'Загружаем прокси';
+ if(path.startsWith('/api/people?')&&!polling)return 'Загружаем список пользователей';
+ if(path==='/api/state'&&!booting&&!polling&&!profileBusy&&!dialog.open)return 'Обновляем данные аккаунта';
+ if(!writing)return '';
+ if(path==='/api/account/username/check')return ''; // inline next to the field
+ if(path.startsWith('/api/auth/'))return 'Проверяем доступ';
+ if(path.startsWith('/api/account/profile/'))return 'Сохраняем профиль в Telegram';
+ if(path.startsWith('/api/account/channels/'))return 'Обновляем канал';
+ if(path.includes('/recovery/'))return 'Проверяем состояние аккаунта';
+ if(path.includes('/proxies'))return 'Сохраняем настройки прокси';
+ if(path.startsWith('/api/people'))return 'Обрабатываем список пользователей';
+ if(path.startsWith('/api/sources'))return 'Проверяем список чатов';
+ if(path==='/api/masslook/tasks')return 'Проверяем чаты и создаём задание';
+ if(path.includes('/tasks')||path.startsWith('/api/jobs'))return 'Обновляем задания';
+ if(path==='/api/account')return 'Отключаем аккаунт';
+ return 'Сохраняем настройки';
+}
+function beginActivity(path,writing,headers){
+ const label=operationLabel(path,writing);
+ if(!label)return;
+ const epoch=accountEpoch,slot=accountSlot,modal=dialog.open;
+ const generator=path==='/api/account/profile/generate';
+ const node=generator?document.getElementById('generator-progress'):document.createElement('div');
+ if(!node)return;
+ if(!generator){
+  node.setAttribute('role','status');
+  node.className=modal?'work-notice in-dialog':'work-notice';
+  node.innerHTML=activityBar(label);
+  const target=modal?dialog.querySelector?.('.dialog-inner'):document.body;
+  if(!target?.appendChild)return;
+  target.appendChild(node);
+ }
+ const current=()=>!ended&&epoch===accountEpoch&&slot===accountSlot&&node.isConnected&&(!modal||dialog.open);
+ let timer=null,controller=null,ended=false,last='',failures=0;
+ if(writing&&stagedOperations[path]&&state.progress_version===1){
+  const key=crypto.randomUUID().replaceAll('-','');
+  headers['X-Story-Operation']=key;
+  const poll=async()=>{
+   if(!current())return;
+   if(document.visibilityState==='hidden'){timer=setTimeout(poll,1800);return;}
+   controller=new AbortController();
+   const timeout=setTimeout(()=>controller.abort(),6000);
+   try{
+    const reply=await api('/api/account/progress',{headers:{'X-Story-Operation':key},cache:'no-store',signal:controller.signal,authPrompt:false});
+    if(!current()||reply.active_account!==slot)return;
+    const p=reply.progress;
+    if(p&&typeof p.label==='string'&&Number.isInteger(p.total)&&Number.isInteger(p.position)&&p.position>=1&&p.position<=p.total){
+     const markup=stepBar(p.label,p.position,p.total);
+     if(last!==markup){node.innerHTML=markup;last=markup;}
+    }
+    failures=0;
+   }catch(error){
+    if(!current())return;
+    if([401,403,404,429].includes(error.status)||++failures>=2){
+     node.innerHTML=activityBar('Ждём ответ сервера');
+     return;
+    }
+   }finally{clearTimeout(timeout);}
+   if(current())timer=setTimeout(poll,failures?3500:1400);
+  };
+  timer=setTimeout(poll,550);
+ }
+ return ()=>{ended=true;clearTimeout(timer);controller?.abort();if(!generator)node.remove();};
+}
+
+
+
 async function api(path,options={}){
  const slot=accountSlot,epoch=accountEpoch,writing=!!options.method&&!['GET','HEAD','OPTIONS'].includes(options.method);
  const cacheable=(!options.method||options.method==='GET')&&(path==='/api/state'||path==='/api/people'||path.startsWith('/api/people?')||path==='/api/dashboard'||path.startsWith('/api/dashboard?')||path.startsWith('/api/dashboard/'));
@@ -82,8 +179,10 @@ async function api(path,options={}){
  if(writing)headers['X-CSRF-Token']=csrf;
  if(options.body&&!(options.body instanceof FormData)){headers['Content-Type']='application/json';options.body=JSON.stringify(options.body);}
  const {authPrompt=true,...requestOptions}=options;
+ let finishActivity;
  if(writing){invalidateReads();accountWrites++;lockAccountPicker();}
  try{
+  finishActivity=beginActivity(path,writing,headers);
   const response=await fetch(path,{...requestOptions,...(cacheable?{cache:'no-store'}:{}),headers,credentials:'same-origin'});
   if(epoch!==accountEpoch)throw scopeChanged();
   if(cacheable&&generation!==readGeneration)throw Object.assign(new Error(''),{status:409,code:'READ_SUPERSEDED'});
@@ -98,7 +197,7 @@ async function api(path,options={}){
   if(!response.ok){if(response.status===401){invalidateReads();if(server&&path!=='/api/auth/login'&&authPrompt){authenticated=false;showLogin();}}const error=new Error(Array.isArray(data.detail)?'Проверьте значения полей.':data.detail||'Не удалось выполнить действие.');Object.assign(error,{status:response.status,code:data.code,hint:data.hint,appealUrl:data.appeal_url,freezeUntil:data.freeze_until,retryAfter:retryDelay(response,30000),diagnosticId:data.diagnostic_id,stageLabel:data.stage_label});throw error;}
   if(cacheable){const etag=response.headers?.get?.('ETag');readCache.delete(cacheKey);if(etag){readCache.set(cacheKey,{etag,encoded:JSON.stringify(data)});while(readCache.size>12)readCache.delete(readCache.keys().next().value);}}
   return data;
- }finally{if(writing){accountWrites--;lockAccountPicker();}}
+ }finally{finishActivity?.();if(writing){accountWrites--;lockAccountPicker();}}
 }
 function nav(mobile=false){const compact={overview:'Обзор',jobs:'Задачи',account:'Акк.'};return Object.entries(labels).filter(([key])=>!mobile||key!=='overview'||dashboardFeatures()).map(([key,label])=>`<button type='button' class='${mobile?'':'nav-btn '}${page===key?'active':''}' data-tab='${key}' aria-label='${label}' ${page===key?"aria-current='page'":''}>${icon(navIcons[key])}<span>${mobile&&dashboardFeatures()?(compact[key]||label):label}</span>${!mobile&&key==='audience'&&state.stats.people?`<span class='nav-count'>${number(state.stats.people)}</span>`:''}</button>`).join('');}
 function title(eyebrow,heading,sub,button=''){return `<div class='page-header'><div><div class='eyebrow'>${eyebrow}</div><h1>${heading}</h1><p class='subtitle'>${sub}</p></div>${button}</div>`;}
@@ -122,7 +221,7 @@ function appealPanel(){
 function recoveryDialog(){
  if(!state.account){toast('Сначала выберите подключённый аккаунт.');return;}
  const s=state.account_safety||{},supported=safetyFeatures();recoveryRequest++;
- showDialog(dialogTitle('Разморозка · аккаунт '+accountSlot)+`<section id='recovery-panel'><p>Снять ограничение может только Telegram после рассмотрения апелляции.</p>${s.message?`<p class='notice'>${esc(s.message)}</p>`:''}${s.delete_at?`<p class='notice warning'>Telegram указал срок до возможного удаления аккаунта: ${esc(date(s.delete_at))}. Это не дата автоматической разморозки.</p>`:''}<section id='account-appeal-panel'>${appealPanel()}</section><a class='btn light' href='${esc(safeAppeal(s.appeal_url))}' target='_blank' rel='noopener noreferrer'>Открыть апелляцию в Telegram</a>${supported?`<div class='recovery-actions'>${button('recovery-check','Проверить статус','light')}${button('recovery-watch',s.watch_enabled?'Выключить наблюдение':'Следить за статусом','light',`data-enabled='${s.watch_enabled?'false':'true'}'`)}${s.can_resume?button('recovery-resume','Продолжить без автореакций','primary'):''}</div><p class='field-hint'>Наблюдение: проверка раз в 15 минут в течение 24 часов, пока сервер работает. После восстановления задания останутся на паузе до вашего продолжения. Паузы Telegram сохраняются.</p>${s.checked_at?`<p>Последняя проверка: ${esc(date(s.checked_at))}</p>`:''}<div class='notice'><span>Автореакции: <strong>${s.reactions_enabled?'включены':'выключены'}</strong>. По умолчанию они отключены; это не гарантия отсутствия ограничений.</span></div>${button('safety-reactions',s.reactions_enabled?'Отключить автореакции':'Включить автореакции','light',`${s.blocked?'disabled':''} data-enabled='${s.reactions_enabled?'false':'true'}'`)}`:`<p class='notice'>Официальная апелляция доступна сейчас. Проверка статуса и защитные настройки появятся после обновления серверного модуля.</p>`}</section><div class='dialog-actions'>${button('close-dialog','Закрыть','light')}</div>`);
+ showDialog(dialogTitle('Разморозка · аккаунт '+accountSlot)+`<section id='recovery-panel'><p>Снять ограничение может только Telegram после рассмотрения апелляции.</p>${s.message?`<p class='notice'>${esc(s.message)}</p>`:''}${s.delete_at?`<p class='notice warning'>Telegram указал срок до возможного удаления аккаунта: ${esc(date(s.delete_at))}. Это не дата автоматической разморозки.</p>`:''}<section id='account-appeal-panel'>${appealPanel()}</section><a class='btn light' href='${esc(safeAppeal(s.appeal_url))}' target='_blank' rel='noopener noreferrer'>Открыть апелляцию в Telegram</a>${supported?`<div class='recovery-actions'>${button('recovery-check','Проверить статус','light')}${button('recovery-watch',s.watch_enabled?'Выключить наблюдение':'Следить за статусом','light',`data-enabled='${s.watch_enabled?'false':'true'}'`)}${s.can_resume?button('recovery-resume','Продолжить без автореакций','primary'):''}</div><p class='field-hint'>Наблюдение: проверка раз в 15 минут в течение 24 часов, пока сервер работает. После восстановления задания останутся на паузе до вашего продолжения. Паузы Telegram сохраняются.</p>${s.checked_at?`<p>Последняя проверка: ${esc(date(s.checked_at))}</p>`:''}<div class='notice'><span>Автореакции: <strong>${s.reactions_enabled?'включены':'выключены'}</strong>. Ручной выбор сохраняется. При ограничениях аккаунта реакции отключаются.</span></div>${button('safety-reactions',s.reactions_enabled?'Отключить автореакции':'Включить автореакции','light',`${s.blocked?'disabled':''} data-enabled='${s.reactions_enabled?'false':'true'}'`)}`:`<p class='notice'>Официальная апелляция доступна сейчас. Проверка статуса и защитные настройки появятся после обновления серверного модуля.</p>`}</section><div class='dialog-actions'>${button('close-dialog','Закрыть','light')}</div>`);
 }
 async function recoveryAction(action,target){
  if(!safetyFeatures()){toast('Дождитесь обновления серверного модуля.');return;}
@@ -199,7 +298,7 @@ function dashboardPage(){
  expireDashboardDay();
  const taskMode=dashboardMode==='task',data=dashboardData,day=data?.period==='day'||(!data&&state.dashboard_version===2);
  const heading=title('ZAVOD 2.0','Дашборд',taskMode?'Статистика выбранного задания за всё время.':day?'Статистика за сегодня с 00:00 по Москве. Новый день начинается в 00:00.':'Подтверждённая активность за последние 24 часа.',button('dashboard-refresh',dashboardLoading?'Обновляем…':'Обновить','light',dashboardLoading?'disabled':'','refresh'));
- const modes=`<div class='dashboard-modes' role='group' aria-label='Сводка статистики'>${[['all','Все аккаунты'],['account','Аккаунт '+accountSlot],['task','Задание']].map(([mode,label])=>`<button type='button' class='btn ${dashboardMode===mode?'primary':'light'}' data-action='dashboard-mode' data-mode='${mode}' aria-pressed='${dashboardMode===mode}'>${label}</button>`).join('')}</div><p class='dashboard-updated' aria-live='polite'>${dashboardUpdated?'Обновлено '+esc(dashboardDate((taskMode?dashboardTaskData?.as_of:data?.as_of)||dashboardUpdated/1000))+' МСК · автоматически раз в 30 секунд при открытом дашборде.':dashboardLoading?'Загружаем сохранённую статистику…':'Нет загруженной статистики.'}</p>`;
+ const modes=`<div class='dashboard-modes' role='group' aria-label='Сводка статистики'>${[['all','Все аккаунты'],['account','Аккаунт '+accountSlot],['task','Задание']].map(([mode,label])=>`<button type='button' class='btn ${dashboardMode===mode?'primary':'light'}' data-action='dashboard-mode' data-mode='${mode}' aria-pressed='${dashboardMode===mode}'>${label}</button>`).join('')}</div><p class='dashboard-updated' aria-live='polite'>${dashboardUpdated?'Обновлено '+esc(dashboardDate((taskMode?dashboardTaskData?.as_of:data?.as_of)||dashboardUpdated/1000))+' МСК · автоматически раз в 30 секунд при открытом дашборде.':dashboardLoading?'Загружаем сохранённую статистику…':'Нет загруженной статистики.'}</p>${dashboardLoading?progressTrack('Загружаем статистику'):''}`;
  const error=dashboardError?`<div class='banner error-banner' role='alert'><span>${esc(dashboardError)}${data||dashboardTaskData?' Показаны предыдущие данные.':''}</span></div>`:'';
  if(taskMode)return heading+modes+error+dashboardTaskPicker()+dashboardTaskReport();
  if(!data)return heading+modes+error+`<section class='card'>${empty('dashboard',dashboardLoading?'Загружаем статистику':'Статистика недоступна',dashboardLoading?'Читаем журнал просмотров и реакций.':'Нажмите «Обновить», чтобы повторить загрузку.')}</section>`;
@@ -278,14 +377,14 @@ function renderJobCard(j){
  if(j.kind==='channel_posts')return channelPostCard(j);
  const sourceRow=state.sources.find(s=>s.id===j.source_id);
  const scanning=j.kind==='scan',streaming=j.kind==='masslook',importing=j.kind==='people_import';
- const progress=j.status==='done'?100:streaming?0:j.total?Math.min(100,Math.round((importing?j.processed:j.checked)/j.total*100)):0;
+ const processed=importing?j.processed:j.checked;
  const heading=streaming?'Парсинг и просмотр':importing?'Добавление пользователей':scanning?'Только сбор и проверка':'Просмотр историй';
- return `<article class='job-card'><div class='job-head'><div class='job-title'><div class='source-icon'>${icon(importing?'people':scanning?'search':'eye')}</div><div><h3>${heading}</h3><small>${scanning||streaming?esc(sourceRow?.title||'Чат'):number(j.total)+' пользователей'} · ${esc(date(j.created_at))}</small></div></div><span class='tag ${esc(j.status)}'>${statuses[j.status]||esc(j.status)}</span></div>${streaming&&j.status!=='done'?'':`<div class='progress-track'><div class='progress-fill' style='width:${progress}%'></div></div>`}<div class='job-summary'><span>${importing?'Обработано '+number(j.processed)+' из '+number(j.total):streaming?'Проверено: '+number(j.checked)+' · С историями: '+number(j.found):scanning&&j.phase==='gather'?'Собрано '+number(j.collected)+' человек':'Проверено '+number(j.checked)+' из '+number(j.total)}</span><span>${scanning||importing?'С историями: '+number(j.found):'Подтверждено просмотров: '+number(j.viewed)}</span></div>${!scanning&&!importing?`<div class='batch-counts'><span>Авторов просмотрено: ${j.viewed&&!j.viewed_users?'нет старых данных':number(j.viewed_users)}</span><span>Реакций: ${number(j.reacted)}</span>${streaming?`<span>${j.batch_size===1?'Истории смотрим сразу':'В пачке: '+number(j.batch_pending)+' / 5'}</span>`:''}${j.unconfirmed?`<span class='uncertain-count'>Попыток без подтверждения: ${number(j.unconfirmed)}</span>`:''}</div>`:''}${scanning?"<p class='job-note'>Это задание собирает аудиторию и проверяет истории. Просмотр в нём не запускался.</p>":''}${importing?`<div class='batch-counts'><span>Новых: ${number(j.added)}</span><span>В аудитории: ${number(j.collected)}</span><span>Повторов: ${number(j.duplicate_users)}</span><span>Пропущено: ${number(j.rejected)}</span></div>`:''}<p class='job-note'>${esc(j.message||'Ожидает выполнения.')}${j.status==='waiting'&&j.next_run>Date.now()/1000?' До '+esc(date(j.next_run))+'.':''}</p>${importing&&j.import_errors?.length?`<details class='import-errors'><summary>Причины пропуска (${number(j.rejected)})</summary><ul>${j.import_errors.map(row=>`<li><code>${esc(row.ref)}</code>: ${esc(row.message)}</li>`).join('')}</ul>${j.rejected>j.import_errors.length?'<p>Показаны первые 20 ошибок.</p>':''}</details>`:''}${['queued','running','waiting','paused','failed'].includes(j.status)?`<div class='job-controls'>${['paused','failed'].includes(j.status)?button('job-resume','Продолжить','light small',`data-id='${esc(j.id)}'`,'play'):button('job-pause','Пауза','light small',`data-id='${esc(j.id)}'`,'pause')}${button('job-cancel','Остановить','light small',`data-id='${esc(j.id)}'`,'stop')}</div>`:''}${state.task_delete_version===1?`<div class='job-controls'>${deletionButton('job',j.id)}</div>`:''}</article>`;
+ return `<article class='job-card'><div class='job-head'><div class='job-title'><div class='source-icon'>${icon(importing?'people':scanning?'search':'eye')}</div><div><h3>${heading}</h3><small>${scanning||streaming?esc(sourceRow?.title||'Чат'):number(j.total)+' пользователей'} · ${esc(date(j.created_at))}</small></div></div><span class='tag ${esc(j.status)}'>${statuses[j.status]||esc(j.status)}</span></div>${(streaming||!j.total)&&j.status!=='done'?(j.status==='running'?activityBar(heading):''):jobProgress(heading,j.status==='done'?(j.total||1):processed,j.total||1,j.status)}<div class='job-summary'><span>${importing?'Обработано '+number(j.processed)+' из '+number(j.total):streaming?'Проверено: '+number(j.checked)+' · С историями: '+number(j.found):scanning&&j.phase==='gather'?'Собрано '+number(j.collected)+' человек':'Проверено '+number(j.checked)+' из '+number(j.total)}</span><span>${scanning||importing?'С историями: '+number(j.found):'Подтверждено просмотров: '+number(j.viewed)}</span></div>${!scanning&&!importing?`<div class='batch-counts'><span>Авторов просмотрено: ${j.viewed&&!j.viewed_users?'нет старых данных':number(j.viewed_users)}</span><span>Реакций: ${number(j.reacted)}</span>${streaming?`<span>${j.batch_size===1?'Истории смотрим сразу':'В пачке: '+number(j.batch_pending)+' / 5'}</span>`:''}${j.unconfirmed?`<span class='uncertain-count'>Попыток без подтверждения: ${number(j.unconfirmed)}</span>`:''}</div>`:''}${scanning?"<p class='job-note'>Это задание собирает аудиторию и проверяет истории. Просмотр в нём не запускался.</p>":''}${importing?`<div class='batch-counts'><span>Новых: ${number(j.added)}</span><span>В аудитории: ${number(j.collected)}</span><span>Повторов: ${number(j.duplicate_users)}</span><span>Пропущено: ${number(j.rejected)}</span></div>`:''}<p class='job-note'>${esc(j.message||'Ожидает выполнения.')}${j.status==='waiting'&&j.next_run>Date.now()/1000?' До '+esc(date(j.next_run))+'.':''}</p>${importing&&j.import_errors?.length?`<details class='import-errors'><summary>Причины пропуска (${number(j.rejected)})</summary><ul>${j.import_errors.map(row=>`<li><code>${esc(row.ref)}</code>: ${esc(row.message)}</li>`).join('')}</ul>${j.rejected>j.import_errors.length?'<p>Показаны первые 20 ошибок.</p>':''}</details>`:''}${['queued','running','waiting','paused','failed'].includes(j.status)?`<div class='job-controls'>${['paused','failed'].includes(j.status)?button('job-resume','Продолжить','light small',`data-id='${esc(j.id)}'`,'play'):button('job-pause','Пауза','light small',`data-id='${esc(j.id)}'`,'pause')}${button('job-cancel','Остановить','light small',`data-id='${esc(j.id)}'`,'stop')}</div>`:''}${state.task_delete_version===1?`<div class='job-controls'>${deletionButton('job',j.id)}</div>`:''}</article>`;
 }
 function eventsView(max=20){return state.events.length?state.events.slice(0,max).map(e=>`<div class='event'><i class='event-mark ${esc(e.level)}'></i><div><p>${esc(e.message)}</p><time>${esc(date(e.created_at))}</time></div></div>`).join(''):empty('clock','Ничего не пропущено','Подключения, результаты и паузы Telegram будут записаны здесь.');}
 function importBatchCard(b){
  const active=(b.queued||0)+(b.running||0)+(b.waiting||0),resumable=(b.paused||0)+(b.failed||0),finished=(b.done||0)+(b.failed||0)+(b.cancelled||0);
- return `<section class='card import-batch'><div class='section-top'><h2>Сбор из файла · ${number(b.total)} чатов</h2><small>${esc(date(b.created_at))}</small></div><div class='progress-track'><div class='progress-fill' style='width:${b.total?Math.round(finished/b.total*100):0}%'></div></div><div class='batch-counts'><span>Готово: ${number(b.done)}</span><span>В очереди: ${number(b.queued)}</span><span>В работе: ${number(b.running)}</span><span>Ожидание: ${number(b.waiting)}</span><span>Пауза: ${number(b.paused)}</span><span>Ошибки: ${number(b.failed)}</span></div>${active||resumable?`<div class='job-controls'>${active?button('import-pause','Пауза всего импорта','light small',`data-id='${esc(b.id)}'`,'pause'):''}${resumable?button('import-resume','Продолжить импорт','light small',`data-id='${esc(b.id)}'`,'play'):''}${button('import-cancel','Остановить импорт','light small',`data-id='${esc(b.id)}'`,'stop')}</div>`:''}</section>`;
+ return `<section class='card import-batch'><div class='section-top'><h2>Сбор из файла · ${number(b.total)} чатов</h2><small>${esc(date(b.created_at))}</small></div>${jobProgress('Чатов обработано',finished,b.total,b.running?'running':'')}<div class='batch-counts'><span>Готово: ${number(b.done)}</span><span>В очереди: ${number(b.queued)}</span><span>В работе: ${number(b.running)}</span><span>Ожидание: ${number(b.waiting)}</span><span>Пауза: ${number(b.paused)}</span><span>Ошибки: ${number(b.failed)}</span></div>${active||resumable?`<div class='job-controls'>${active?button('import-pause','Пауза всего импорта','light small',`data-id='${esc(b.id)}'`,'pause'):''}${resumable?button('import-resume','Продолжить импорт','light small',`data-id='${esc(b.id)}'`,'play'):''}${button('import-cancel','Остановить импорт','light small',`data-id='${esc(b.id)}'`,'stop')}</div>`:''}</section>`;
 }
 function jobsPage(){
  if(taskFeatures())return tasksPage();
@@ -341,23 +440,31 @@ function confirmBulk(action){
 function discoveryPanel(){
  const d=state.discovery;if(state.discovery_version!==1||!d||!state.account)return '';
  const s=d.settings||{};
- return `<section class='card discovery-card'><div class='quota-heading'><strong>Бюджет поиска · аккаунт ${accountSlot}</strong>${icon('search')}</div><div class='quota-counts'><span>Запросов за час: <b>${number(d.hour_used)} / ${number(s.hour_limit)}</b></span><span>За сутки: <b>${number(d.day_used)} / ${number(s.day_limit)}</b></span><span>Кэш пустых проверок: <b>${number(s.cache_seconds)} сек.</b></span></div>${d.next_available_at?`<p class='notice' role='status'>Бюджет поиска исчерпан. Автоматическое продолжение после ${esc(date(d.next_available_at))}.</p>`:''}<details data-keep='discovery-settings'><summary>Настроить поиск</summary><form id='discovery-form'><fieldset><div class='pacing-grid'><label class='field'><span>Запросов в час</span><input name='hour_limit' type='number' min='1' max='3000' step='1' value='${esc(s.hour_limit)}' required inputmode='numeric'></label><label class='field'><span>Запросов в сутки</span><input name='day_limit' type='number' min='1' max='10000' step='1' value='${esc(s.day_limit)}' required inputmode='numeric'></label><label class='field'><span>Кэш, секунд</span><input name='cache_seconds' type='number' min='0' max='600' step='1' value='${esc(s.cache_seconds)}' required inputmode='numeric'></label></div><p class='field-hint'>Учитываются попытки поисковых запросов, а не люди. Несколько людей могут проверяться одним запросом. Учёт начинается с этого обновления; при потере ответа попытка остаётся в бюджете. Окна скользящие, с точностью до минуты; настройки не обнуляют расход. Кэш 0 — выключен. Новая история может обнаружиться после истечения кэша. Внутренние бюджеты не гарантируют отсутствие ограничений Telegram.</p><div id='discovery-error' class='inline-error' role='alert'></div><button class='btn primary' type='submit'>Сохранить бюджет поиска</button></fieldset></form></details></section>`;
+ return `<section class='card discovery-card'><div class='quota-heading'><strong>Бюджет поиска · аккаунт ${accountSlot}</strong>${icon('search')}</div><div class='quota-counts'><span>Запросов за час: <b>${number(d.hour_used)} / ${number(s.hour_limit)}</b>${quotaMeter('Поиск за час',d.hour_used,s.hour_limit)}</span><span>За сутки: <b>${number(d.day_used)} / ${number(s.day_limit)}</b>${quotaMeter('Поиск за сутки',d.day_used,s.day_limit)}</span><span>Кэш пустых проверок: <b>${number(s.cache_seconds)} сек.</b></span></div>${d.next_available_at?`<p class='notice' role='status'>Бюджет поиска исчерпан. Автоматическое продолжение после ${esc(date(d.next_available_at))}.</p>`:''}<details data-keep='discovery-settings'><summary>Настроить поиск</summary><form id='discovery-form'><fieldset><div class='pacing-grid'><label class='field'><span>Запросов в час</span><input name='hour_limit' type='number' min='1' max='3000' step='1' value='${esc(s.hour_limit)}' required inputmode='numeric'></label><label class='field'><span>Запросов в сутки</span><input name='day_limit' type='number' min='1' max='10000' step='1' value='${esc(s.day_limit)}' required inputmode='numeric'></label><label class='field'><span>Кэш, секунд</span><input name='cache_seconds' type='number' min='0' max='600' step='1' value='${esc(s.cache_seconds)}' required inputmode='numeric'></label></div><p class='field-hint'>Учитываются попытки поисковых запросов, а не люди. Несколько людей могут проверяться одним запросом. Учёт начинается с этого обновления; при потере ответа попытка остаётся в бюджете. Окна скользящие, с точностью до минуты; настройки не обнуляют расход. Кэш 0 — выключен. Новая история может обнаружиться после истечения кэша. Внутренние бюджеты не гарантируют отсутствие ограничений Telegram.</p><div id='discovery-error' class='inline-error' role='alert'></div><button class='btn primary' type='submit'>Сохранить бюджет поиска</button></fieldset></form></details></section>`;
 }
 async function showChatReport(sort='yield',offset=0){
  if(state.chat_report_version!==1)throw new Error('Дождитесь обновления отчётов.');
  const request=++chatReportRequest,slot=accountSlot,epoch=accountEpoch;
- showDialog(dialogTitle('Сравнение чатов')+'<p>Загружаем результаты…</p>');dialog.dataset.chatReport=String(request);
- const data=await api('/api/reports/chats?'+new URLSearchParams({sort,offset:String(offset),limit:'25'}));
+ showDialog(dialogTitle('Сравнение чатов')+`<div role="status">${activityBar("Загружаем результаты…")}</div>`);dialog.dataset.chatReport=String(request);
+ let data;
+ try{data=await api('/api/reports/chats?'+new URLSearchParams({sort,offset:String(offset),limit:'25'}));}
+ catch(error){
+  if(dialog.open&&dialog.dataset.chatReport===String(request)&&epoch===accountEpoch)
+   showDialog(dialogTitle('Сравнение чатов')+`<p role="alert" class="inline-error">${esc(error.message||'Не удалось получить отчёт.')}</p>`);
+  return;
+ }
  if(request!==chatReportRequest||dialog.dataset.chatReport!==String(request)||slot!==accountSlot||epoch!==accountEpoch||!dialog.open)return;
  const options=[['yield','Доля проверок с историями'],['checks','Количество проверок'],['repeats','Повторные проверки из кэша'],['queries','Поисковые запросы'],['errors','Ошибки чатов'],['time','Время обработки']];
  showDialog(dialogTitle('Сравнение чатов')+`<p>Аккаунт ${slot}. Чатов в истории: ${number(data.total)}.</p><label class='field'><span>Сортировать по</span><select id='chat-report-sort'>${options.map(([v,label])=>`<option value='${v}' ${v===sort?'selected':''}>${label}</option>`).join('')}</select></label><p class='field-hint'>${esc(data.metrics_note)}</p><div class='chat-report-list'>${data.rows.length?data.rows.map(r=>`<article class='chat-report-row'><strong>${esc(r.ref)}</strong><div class='batch-counts'><span>Проверок: ${number(r.checked)}</span><span>С историями: ${number(r.found)} (${number(r.story_percent)}%)</span><span>Запусков: ${number(r.runs)}</span><span>Ошибок: ${number(r.errors)}</span></div><p>${r.tracked_runs?`Поисковых запросов: ${number(r.query_count)} · Из кэша: ${number(r.cache_hits)} · В работе: ${number(Math.round(r.work_ms/1000))} сек.${r.checks_per_minute!=null?' · Темп в работе: '+number(r.checks_per_minute)+' проверок/мин.':''}`:'Новые метрики для этого чата ещё не собирались.'}</p></article>`).join(''):'<p>Результаты появятся после обработки чатов.</p>'}</div><div class='pagination'><span>${data.total?offset+1:0}–${offset+data.rows.length} из ${number(data.total)}</span><div>${button('report-page','Назад','light small',`data-sort='${esc(sort)}' data-offset='${Math.max(0,offset-25)}' ${offset?'':'disabled'}`)}${button('report-page','Далее','light small',`data-sort='${esc(sort)}' data-offset='${offset+25}' ${offset+data.rows.length<data.total?'':'disabled'}`)}</div></div><div class='dialog-actions'>${button('export-chat-report','Скачать CSV','light',`data-sort='${esc(sort)}'`,'download')}${button('close-dialog','Закрыть','light')}</div>`);
 }
 async function downloadChatReport(sort){
  const slot=accountSlot,epoch=accountEpoch;
+ const stop=beginActivity('/api/reports/chats.csv',false,{});try{
  const response=await fetch('/api/reports/chats.csv?'+new URLSearchParams({sort}),{credentials:'same-origin',headers:{'X-Story-Account':String(slot)}});
  if(epoch!==accountEpoch)throw scopeChanged();if(!response.ok)throw new Error('Не удалось скачать отчёт.');
  const blob=await response.blob();if(epoch!==accountEpoch)throw scopeChanged();
  const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='zavod-account-'+slot+'-chats.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),10000);
+ }finally{stop?.();}
 }
 function viewLimit(){return Number.isInteger(state.view_limit_24h)&&state.view_limit_24h>0?state.view_limit_24h:200;}
 function budgetUsed(){return state.view_budget?.used??state.stats.views_24h;}
@@ -365,7 +472,7 @@ function reactionPolicyText(){if(safetyFeatures()&&!state.account_safety?.reacti
 function reactionPacingPanel(){
  const p=state.reaction_pacing;if(state.reaction_pacing_version!==1||!p||!state.account)return '';
  const s=p.settings||{},enabled=!!state.account_safety?.reactions_enabled,waitUntil=Math.max(p.next_available_at||0,p.day_next_available_at||0);
- return `<section class='card pacing-card'><div class='quota-heading'><strong>Автореакции · аккаунт ${accountSlot}</strong>${button('safety-reactions',enabled?'Выключить':'Включить','light small',`${safetyBlocked()?'disabled':''} data-enabled='${enabled?'false':'true'}'`)}</div><p><strong>${enabled?'Включены':'Выключены'}</strong> · одна реакция автору за 24 часа.</p><div class='quota-counts'><span>Попыток за минуту: <b>${number(p.minute_used)} / ${number(s.minute_limit)}</b></span><span>За час: <b>${number(p.hour_used)} / ${number(s.hour_limit)}</b></span><span>За сутки: <b>${number(p.day_used)} / ${number(p.day_limit||state.reaction_limit_24h||777)}</b></span><span>Интервал: <b>${number(p.effective_interval)} сек.</b></span></div>${waitUntil?`<p class='notice' role='status'>${p.day_next_available_at===waitUntil?'Суточный лимит попыток реакций.':p.reason==='telegram'?'Обязательная пауза Telegram.':'Ожидание темпа реакций аккаунта.'} Автоматическое продолжение после ${esc(date(waitUntil))}.</p>`:''}${p.adaptive_multiplier>1?`<p class='notice warning'>После FloodWait интервал увеличен в ${number(p.adaptive_multiplier)} раза. Темп будет восстанавливаться ступенями по 15 минут, до ${esc(date(p.adaptive_until))}.</p>`:''}<details><summary>Настроить темп реакций</summary><form id='reaction-pacing-form'><fieldset><div class='pacing-grid'><label class='field'><span>Попыток в минуту</span><input name='minute_limit' type='number' min='1' max='30' required value='${esc(s.minute_limit)}'></label><label class='field'><span>Попыток в час</span><input name='hour_limit' type='number' min='1' max='777' required value='${esc(s.hour_limit)}'></label><label class='field'><span>Интервал, секунд</span><input name='interval_seconds' type='number' min='1' max='300' required value='${esc(s.interval_seconds)}'></label></div><p class='field-hint'>Общие ограничения для всех заданий аккаунта. Это настройки ZAVOD, а не гарантированные безопасные нормы Telegram. Обязательная пауза Telegram и ручные паузы заданий сохраняются.</p><div id='reaction-pacing-error' class='inline-error' role='alert'></div><button type='submit' class='btn primary'>Сохранить темп</button></fieldset></form></details></section>`;
+ return `<section class='card pacing-card'><div class='quota-heading'><strong>Автореакции · аккаунт ${accountSlot}</strong>${button('safety-reactions',enabled?'Выключить':'Включить','light small',`${safetyBlocked()?'disabled':''} data-enabled='${enabled?'false':'true'}'`)}</div><p><strong>${enabled?'Включены':'Выключены'}</strong> · одна реакция автору за 24 часа.</p><div class='quota-counts'><span>Попыток за минуту: <b>${number(p.minute_used)} / ${number(s.minute_limit)}</b>${quotaMeter('Реакции за минуту',p.minute_used,s.minute_limit)}</span><span>За час: <b>${number(p.hour_used)} / ${number(s.hour_limit)}</b>${quotaMeter('Реакции за час',p.hour_used,s.hour_limit)}</span><span>За сутки: <b>${number(p.day_used)} / ${number(p.day_limit||state.reaction_limit_24h||777)}</b>${quotaMeter('Реакции за сутки',p.day_used,p.day_limit||state.reaction_limit_24h||777)}</span><span>Интервал: <b>${number(p.effective_interval)} сек.</b></span></div>${waitUntil?`<p class='notice' role='status'>${p.day_next_available_at===waitUntil?'Суточный лимит попыток реакций.':p.reason==='telegram'?'Обязательная пауза Telegram.':'Ожидание темпа реакций аккаунта.'} Автоматическое продолжение после ${esc(date(waitUntil))}.</p>`:''}${p.adaptive_multiplier>1?`<p class='notice warning'>После FloodWait интервал увеличен в ${number(p.adaptive_multiplier)} раза. Темп будет восстанавливаться ступенями по 15 минут, до ${esc(date(p.adaptive_until))}.</p>`:''}<details><summary>Настроить темп реакций</summary><form id='reaction-pacing-form'><fieldset><div class='pacing-grid'><label class='field'><span>Попыток в минуту</span><input name='minute_limit' type='number' min='1' max='30' required value='${esc(s.minute_limit)}'></label><label class='field'><span>Попыток в час</span><input name='hour_limit' type='number' min='1' max='777' required value='${esc(s.hour_limit)}'></label><label class='field'><span>Интервал, секунд</span><input name='interval_seconds' type='number' min='1' max='300' required value='${esc(s.interval_seconds)}'></label></div><p class='field-hint'>Общие ограничения для всех заданий аккаунта. Это настройки ZAVOD, а не гарантированные безопасные нормы Telegram. Обязательная пауза Telegram и ручные паузы заданий сохраняются.</p><div id='reaction-pacing-error' class='inline-error' role='alert'></div><button type='submit' class='btn primary'>Сохранить темп</button></fieldset></form></details></section>`;
 }
 function scheduleDate(stamp,zone){if(!stamp)return '—';try{return new Intl.DateTimeFormat('ru-RU',{timeZone:zone,day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}).format(stamp*1000);}catch{return date(stamp);}}
 function scheduleRow(w={start:'',end:''}){return `<div class='schedule-row'><label class='field'><span>С</span><input type='time' name='window_start' value='${esc(w.start)}' aria-label='Начало интервала'></label><label class='field'><span>До</span><input type='time' name='window_end' value='${esc(w.end)}' aria-label='Конец интервала'></label>${button('schedule-remove','Удалить','light small','','trash')}</div>`;}
@@ -380,7 +487,7 @@ function workSchedulePanel(){
 function apiSetupGuide(){return `<details class='api-setup-guide'><summary>Свои API ID и API Hash · инструкция для телефона</summary><ol><li>Откройте <a href='https://my.telegram.org' target='_blank' rel='noopener noreferrer'>my.telegram.org</a> в браузере телефона и войдите в свой аккаунт Telegram.</li><li>Откройте «API development tools», заполните форму приложения. Для названия можно использовать ZAVOD 2.0.</li><li>Скопируйте API ID и API Hash в поля «Свои API ID и API Hash» при новом подключении аккаунта в ZAVOD.</li></ol><p>Получение параметров бесплатно. Параметры вводятся в форме ZAVOD; отправлять их в чат не нужно. Текущие сессии автоматически не меняются.</p><p>Собственный API ID требуется по <a href='https://core.telegram.org/api/terms' target='_blank' rel='noopener noreferrer'>правилам Telegram</a>; это не гарантия отсутствия ограничений.</p></details>`;}
 function quotaSummary(){
  const q=state.view_budget;if(!q)return '';
- return `<section class='card quota-card' aria-label='Суточный лимит аккаунта'><div class='quota-heading'><strong>Квота аккаунта за 24 часа</strong><span>${number(q.used)} / ${number(q.limit)}</span></div><div class='quota-counts'><span>Подтверждено: <b>${number(q.confirmed)}</b></span><span>Историй без подтверждения: <b>${number(q.unconfirmed)}</b></span><span>Осталось: <b>${number(q.remaining)}</b></span></div><p>Общая для всех заданий этого аккаунта. Карточки ниже показывают результаты отдельных заданий. Неподтверждённые истории занимают место до истечения 24 часов, но не засчитываются в просмотры.</p></section>`;
+ return `<section class='card quota-card' aria-label='Суточный лимит аккаунта'><div class='quota-heading'><strong>Квота аккаунта за 24 часа</strong><span>${number(q.used)} / ${number(q.limit)}</span></div>${quotaMeter('Истории за сутки',q.used,q.limit)}<div class='quota-counts'><span>Подтверждено: <b>${number(q.confirmed)}</b></span><span>Историй без подтверждения: <b>${number(q.unconfirmed)}</b></span><span>Осталось: <b>${number(q.remaining)}</b></span></div><p>Общая для всех заданий этого аккаунта. Карточки ниже показывают результаты отдельных заданий. Неподтверждённые истории занимают место до истечения 24 часов, но не засчитываются в просмотры.</p></section>`;
 }
 function taskOverview(){
  const tasks=state.masslook_tasks||[],active=tasks.filter(t=>['queued','running','waiting'].includes(t.status)).length;
@@ -397,7 +504,7 @@ function viewErrorNote(error){
 }
 function renderMasslookTaskCard(t){
  const active=['queued','running','waiting'].includes(t.status),finished=(t.done||0)+(t.failed||0)+(t.cancelled||0);
- return `<article class='job-card masslook-task'><div class='job-head'><div class='job-title'><div class='source-icon'>${icon('jobs')}</div><div><h3>${esc(t.name)}</h3><small>${esc(t.filename)} · ${number(t.total)} чатов</small></div></div><span class='tag ${esc(t.status)}'>${statuses[t.status]||esc(t.status)}</span></div><div class='progress-track'><div class='progress-fill' style='width:${t.total?Math.round(finished/t.total*100):0}%'></div></div><div class='task-stats'><div><strong>${number(t.checked)}</strong><span>Проверено людей</span></div><div><strong>${number(t.found)}</strong><span>С историями</span></div><div><strong>${number(t.viewed)}</strong><span>Просмотров</span></div><div><strong>${number(t.reacted)}</strong><span>Реакций</span></div></div><div class='batch-counts'><span>Чатов готово: ${number(t.done)} / ${number(t.total)}</span>${t.failed?`<span>Ошибок чатов: ${number(t.failed)}</span>`:''}${t.unconfirmed?`<span class='uncertain-count'>Попыток без подтверждения: ${number(t.unconfirmed)}</span>`:''}${t.skipped_seen?`<span>Уже просмотрено ранее: ${number(t.skipped_seen)}</span>`:''}${t.skipped_unknown?`<span>Пропущено после прежней потери ответа: ${number(t.skipped_unknown)}</span>`:''}</div>${active&&t.current_chat?`<p class='task-current'>${icon('chat')}<span>${esc(t.current_chat)}</span></p>`:''}<p class='job-note'>${esc(t.status==='paused'&&t.pause_reason==='manual'?'Задание на паузе. Нажмите «Продолжить», когда будете готовы.':t.status==='cancelled'?'Задание остановлено.':t.status==='done'?'Обработка файла завершена.':t.message||'Ждёт своей очереди на выбранном аккаунте.')}${t.status==='waiting'&&t.next_run>Date.now()/1000?' Продолжим автоматически после '+esc(date(t.next_run))+'.':''}</p>${viewErrorNote(t.last_view_error)}<div class='job-controls'>${button('task-chats','Чаты и результаты','light small',`data-id='${esc(t.id)}'`,'chat')}${active?button('task-pause','Пауза','light small',`data-id='${esc(t.id)}'`,'pause'):t.status==='paused'?button('task-resume','Продолжить','primary small',`data-id='${esc(t.id)}'`,'play'):''}${active||t.status==='paused'?button('task-cancel','Остановить','light small',`data-id='${esc(t.id)}'`,'stop'):''}${deletionButton('task',t.id)}</div></article>`;
+ return `<article class='job-card masslook-task'><div class='job-head'><div class='job-title'><div class='source-icon'>${icon('jobs')}</div><div><h3>${esc(t.name)}</h3><small>${esc(t.filename)} · ${number(t.total)} чатов</small></div></div><span class='tag ${esc(t.status)}'>${statuses[t.status]||esc(t.status)}</span></div>${jobProgress('Чатов обработано',finished,t.total,t.status)}<div class='task-stats'><div><strong>${number(t.checked)}</strong><span>Проверено людей</span></div><div><strong>${number(t.found)}</strong><span>С историями</span></div><div><strong>${number(t.viewed)}</strong><span>Просмотров</span></div><div><strong>${number(t.reacted)}</strong><span>Реакций</span></div></div><div class='batch-counts'><span>Чатов готово: ${number(t.done)} / ${number(t.total)}</span>${t.failed?`<span>Ошибок чатов: ${number(t.failed)}</span>`:''}${t.unconfirmed?`<span class='uncertain-count'>Попыток без подтверждения: ${number(t.unconfirmed)}</span>`:''}${t.skipped_seen?`<span>Уже просмотрено ранее: ${number(t.skipped_seen)}</span>`:''}${t.skipped_unknown?`<span>Пропущено после прежней потери ответа: ${number(t.skipped_unknown)}</span>`:''}</div>${active&&t.current_chat?`<p class='task-current'>${icon('chat')}<span>${esc(t.current_chat)}</span></p>`:''}<p class='job-note'>${esc(t.status==='paused'&&t.pause_reason==='manual'?'Задание на паузе. Нажмите «Продолжить», когда будете готовы.':t.status==='cancelled'?'Задание остановлено.':t.status==='done'?'Обработка файла завершена.':t.message||'Ждёт своей очереди на выбранном аккаунте.')}${t.status==='waiting'&&t.next_run>Date.now()/1000?' Продолжим автоматически после '+esc(date(t.next_run))+'.':''}</p>${viewErrorNote(t.last_view_error)}<div class='job-controls'>${button('task-chats','Чаты и результаты','light small',`data-id='${esc(t.id)}'`,'chat')}${active?button('task-pause','Пауза','light small',`data-id='${esc(t.id)}'`,'pause'):t.status==='paused'?button('task-resume','Продолжить','primary small',`data-id='${esc(t.id)}'`,'play'):''}${active||t.status==='paused'?button('task-cancel','Остановить','light small',`data-id='${esc(t.id)}'`,'stop'):''}${deletionButton('task',t.id)}</div></article>`;
 }
 function tasksPage(){
  const allTasks=state.masslook_tasks||[],tasks=allTasks.filter(taskMatches),other=(state.jobs||[]).filter(taskMatches);
@@ -412,16 +519,21 @@ function newMasslookTask(){
 }
 async function showTaskChats(id,offset=0){
  const request=++taskDetailsRequest,task=(state.masslook_tasks||[]).find(t=>t.id===id);
- showDialog(dialogTitle(task?.name||'Чаты задания')+`<p>Загружаем результаты…</p>`);dialog.dataset.task=id;
- const result=await api(`/api/masslook/tasks/${encodeURIComponent(id)}?offset=${offset}&limit=50`);
+ showDialog(dialogTitle(task?.name||'Чаты задания')+`<div role="status">${activityBar("Загружаем результаты…")}</div>`);dialog.dataset.task=id;
+ let result;
+ try{result=await api(`/api/masslook/tasks/${encodeURIComponent(id)}?offset=${offset}&limit=50`);}
+ catch(error){
+  if(dialog.open&&dialog.dataset.task===id&&taskDetailsRequest===request)
+   showDialog(dialogTitle(task?.name||'Чаты задания')+`<p role="alert" class="inline-error">${esc(error.message||'Не удалось получить отчёт.')}</p>`);
+  return;
+ }
  if(request!==taskDetailsRequest||!dialog.open||dialog.dataset.task!==id)return;
  dialog.innerHTML=`<div class='dialog-inner'>${dialogTitle(task?.name||'Чаты задания')}<div class='task-chat-list'>${result.chats.map(c=>`<article class='task-chat-row'><div><code>${esc(c.ref)}</code><span class='tag ${esc(c.status)}'>${statuses[c.status]||esc(c.status)}</span></div><p>Проверено ${number(c.checked)} · С историями ${number(c.found)} · Просмотров ${number(c.viewed)}</p><small>${esc(c.message||'Ожидает своей очереди.')}</small>${viewErrorNote(c.last_view_error)}</article>`).join('')}</div><div class='pagination'><span>${result.total?offset+1:0}–${offset+result.chats.length} из ${number(result.total)}</span><div>${button('task-chats','Назад','light small',`data-id='${esc(id)}' data-offset='${Math.max(0,offset-50)}' ${offset===0?'disabled':''}`)}${button('task-chats','Далее','light small',`data-id='${esc(id)}' data-offset='${offset+50}' ${offset+result.chats.length>=result.total?'disabled':''}`)}</div></div></div>`;
 }
 
 function channelPostCard(j){
- const progress=j.total?Math.min(100,Math.round(j.checked/j.total*100)):0;
  const names={forwarded:'Перенесено',skipped:'Пропущено',uncertain:'Без подтверждения'};
- return `<article class='job-card'><div class='job-head'><div class='job-title'><div class='source-icon'>${icon('chat')}</div><div><h3>Публикации канала</h3><small>${esc(j.channel_title)} · ${esc(date(j.created_at))}</small></div></div><span class='tag ${esc(j.status)}'>${statuses[j.status]||esc(j.status)}</span></div><div class='progress-track'><div class='progress-fill' style='width:${progress}%'></div></div><div class='job-summary'><span>Обработано ${number(j.checked)} из ${number(j.total)} ссылок</span><span>Перенесено: ${number(j.published)}</span></div><div class='batch-counts'><span>Сообщений: ${number(j.published_messages)}</span><span>Пропущено: ${number(j.rejected)}</span><span>Без подтверждения: ${number(j.unconfirmed)}</span></div><p class='job-note'>${esc(j.message||'Ожидает переноса.')}</p>${j.uncertain_post?"<p class='notice warning'>Проверьте последний пост в Telegram. При продолжении он будет пропущен без повторной пересылки.</p>":''}${j.post_results?.length?`<details class='post-results'><summary>Результаты по ссылкам</summary><ul>${j.post_results.map(r=>`<li><strong>${names[r.status]||'Результат'}</strong><code>${esc(r.link)}</code><span>${esc(r.message)}</span></li>`).join('')}</ul></details>`:''}${['queued','running','waiting','paused','failed'].includes(j.status)?`<div class='job-controls'>${['paused','failed'].includes(j.status)?button('job-resume','Продолжить','light small',`data-id='${esc(j.id)}'`,'play'):button('job-pause','Пауза','light small',`data-id='${esc(j.id)}'`,'pause')}${button('job-cancel','Остановить','light small',`data-id='${esc(j.id)}'`,'stop')}</div>`:''}</article>`;
+ return `<article class='job-card'><div class='job-head'><div class='job-title'><div class='source-icon'>${icon('chat')}</div><div><h3>Публикации канала</h3><small>${esc(j.channel_title)} · ${esc(date(j.created_at))}</small></div></div><span class='tag ${esc(j.status)}'>${statuses[j.status]||esc(j.status)}</span></div>${jobProgress('Публикаций обработано',j.checked,j.total,j.status)}<div class='job-summary'><span>Обработано ${number(j.checked)} из ${number(j.total)} ссылок</span><span>Перенесено: ${number(j.published)}</span></div><div class='batch-counts'><span>Сообщений: ${number(j.published_messages)}</span><span>Пропущено: ${number(j.rejected)}</span><span>Без подтверждения: ${number(j.unconfirmed)}</span></div><p class='job-note'>${esc(j.message||'Ожидает переноса.')}</p>${j.uncertain_post?"<p class='notice warning'>Проверьте последний пост в Telegram. При продолжении он будет пропущен без повторной пересылки.</p>":''}${j.post_results?.length?`<details class='post-results'><summary>Результаты по ссылкам</summary><ul>${j.post_results.map(r=>`<li><strong>${names[r.status]||'Результат'}</strong><code>${esc(r.link)}</code><span>${esc(r.message)}</span></li>`).join('')}</ul></details>`:''}${['queued','running','waiting','paused','failed'].includes(j.status)?`<div class='job-controls'>${['paused','failed'].includes(j.status)?button('job-resume','Продолжить','light small',`data-id='${esc(j.id)}'`,'play'):button('job-pause','Пауза','light small',`data-id='${esc(j.id)}'`,'pause')}${button('job-cancel','Остановить','light small',`data-id='${esc(j.id)}'`,'stop')}</div>`:''}</article>`;
 }
 function workspaceFeatures(){return state.workspace_version===1;}
 function usernameTools(scope){
@@ -434,7 +546,7 @@ async function checkUsername(target){
  const form=target.closest('form'),field=form?.elements.username,result=form?.querySelector('.username-result');
  if(!field||!result)return;
  const value=field.value,epoch=accountEpoch,probe=crypto.randomUUID();
- form.dataset.usernameProbe=probe;target.disabled=true;result.dataset.state='checking';result.textContent='Проверяем в Telegram…';
+ form.dataset.usernameProbe=probe;target.disabled=true;result.dataset.state='checking';result.innerHTML=activityBar('Проверяем в Telegram…');
  try{
   const d=await api('/api/account/username/check',{method:'POST',body:{username:value,scope:target.dataset.scope,channel_id:form.dataset.channel||''}});
   if(!form.isConnected||epoch!==accountEpoch||field.value!==value||form.dataset.usernameProbe!==probe)return;
@@ -480,7 +592,7 @@ function lockProfileForms(value){document.querySelectorAll('.profile-form fields
 async function refreshProfile(){
  if(!state.account||profileBusy||profileLoading)return;
  const epoch=accountEpoch;profileLoading=true;lockProfileForms(true);
- const loading=document.getElementById('profile-loading');if(loading)loading.textContent='Проверяем профиль…';
+ const loading=document.getElementById('profile-loading');if(loading)loading.innerHTML=activityBar('Проверяем профиль…');
  const error=document.getElementById('profile-error');if(error)error.textContent='';
  try{const d=await api('/api/account/profile');state.account=d.account;if(page==='account'){render();}}
  catch(err){if(page==='account')showError(document.getElementById('profile-error'),err);else toast(err.message);}
@@ -565,7 +677,7 @@ const dialogViewer=(()=>{
   return rows+empty+(v.next&&!v.error?more(v,'Ещё диалоги'):'');
  }
  function more(v,label){
-  return `<button type="button" class="dm-more" data-action="dm-more" ${v.pending?'disabled':''}>${v.pending?'Загружаем…':label}</button>`;
+  return `<button type="button" class="dm-more" data-action="dm-more" ${v.pending?'disabled':''}>${v.pending?activityBar('Загружаем…'):label}</button>`;
  }
  function history(v){
   const thread=v.thread;
@@ -594,7 +706,7 @@ const dialogViewer=(()=>{
   const title=item?.title||'Диалоги';
   const subtitle=slotName();
   const status=v.error?`<div class="dm-error" role="alert">${esc(v.error)}<button type="button" data-action="dm-retry">${v.expired?'К списку':'Повторить'}</button></div>`:
-   v.pending&&!v.paging?'<div role="status" class="dm-progress">Загружаем…</div>':'';
+   v.pending&&!v.paging?`<div role="status" class="dm-progress">${activityBar(item?'Загружаем переписку…':'Загружаем диалоги…')}</div>`:'';
   dialog.setAttribute('aria-label',title+' · '+subtitle);
   dialog.innerHTML=`<section class="dm-shell">
    <div class="dm-head">
@@ -706,7 +818,8 @@ function generatorReport(value=state.profile_generation){
  if(!value)return '';
  const labels={about:'Описание',name:'Имя и фамилия',username:'Username',photo:'Аватар'},statuses={done:'Готово',failed:'Не изменено',skipped:'Пропущено',uncertain:'Не подтверждено',pending:'Не выполнялось'};
  const plan=value.plan||{},photo=/^\/api\/account\/profile\/generator\/avatar\/(?:draw1|anime1)_[0-9a-f]{32}$/.test(value.avatar_url||'')?value.avatar_url:'';
- return `<details class='generator-report' data-keep='generation-${esc(value.id)}'><summary>Результат генерации: ${value.status==='done'?'готово':value.status==='partial'?'частично':'проверьте профиль'}</summary><div class='generator-preview'>${photo?`<img src='${esc(photo)}?account=${accountSlot}' alt='Аватар профиля'>`:''}<div><strong>${esc(plan.first_name)} ${esc(plan.last_name)}</strong><p>@${esc(plan.username)}</p><p>${esc(plan.about)}</p></div></div><p>${esc(value.message||'Автоматического повтора изменений нет.')}</p><dl>${Object.entries(labels).map(([key,label])=>{const s=value.steps?.[key]||{};return `<div><dt>${label}</dt><dd><b>${esc(statuses[s.status]||'Не подтверждено')}</b>${s.message?`<span>${esc(s.message)}</span>`:''}</dd></div>`;}).join('')}</dl><p class='field-hint'>Показан сгенерированный вариант. Применённые поля отмечены отдельно. Изменения не откатываются автоматически.</p></details>`;
+ const confirmed=Object.keys(labels).filter(key=>value.steps?.[key]?.status==='done').length;
+ return `<details class='generator-report' data-keep='generation-${esc(value.id)}'><summary>Результат генерации: ${value.status==='done'?'готово':value.status==='partial'?'частично':'проверьте профиль'}</summary>${activityBar('Подтверждено изменений',confirmed,4,confirmed+' из 4')}<div class='generator-preview'>${photo?`<img src='${esc(photo)}?account=${accountSlot}' alt='Аватар профиля'>`:''}<div><strong>${esc(plan.first_name)} ${esc(plan.last_name)}</strong><p>@${esc(plan.username)}</p><p>${esc(plan.about)}</p></div></div><p>${esc(value.message||'Автоматического повтора изменений нет.')}</p><dl>${Object.entries(labels).map(([key,label])=>{const s=value.steps?.[key]||{};return `<div><dt>${label}</dt><dd><b>${esc(statuses[s.status]||'Не подтверждено')}</b>${s.message?`<span>${esc(s.message)}</span>`:''}</dd></div>`;}).join('')}</dl><p class='field-hint'>Показан сгенерированный вариант. Применённые поля отмечены отдельно. Изменения не откатываются автоматически.</p></details>`;
 }
 function updateGeneratorPanel(){
  const controls=document.getElementById('profile-generator-controls');if(controls)controls.innerHTML=generatorControls();
@@ -719,33 +832,39 @@ async function runProfileGenerator(){
  const slot=accountSlot,epoch=accountEpoch;
  const requestId=generationPendingId||crypto.randomUUID();generationPendingId=requestId;
  profileBusy=true;lockProfileForms(true);updateGeneratorPanel();
- showDialog(dialogTitle('Генерация · аккаунт '+slot)+`<p role='status'>Подбираем аватар, имя со смайликом, призыв в фамилии, описание и свободный username. Дождитесь результата.</p>`);
+ showDialog(dialogTitle('Генерация · аккаунт '+slot)+`<section id="generator-progress" aria-live="polite" aria-atomic="true">${activityBar('Подготавливаем профиль')}</section><p class="generation-note">Подберём аватар, имя, описание и свободный username.</p>`);
+ const activity=document.getElementById('generator-progress');
+ const visible=()=>dialog.open&&dialog.dataset.generation===requestId;
+ dialog.dataset.generation=requestId;
  try{
   const data=await api('/api/account/profile/generate',{method:'POST',body:{request_id:requestId}});
   if(epoch!==accountEpoch)throw scopeChanged();
   state.profile_generation=data.generation;generationPendingId='';
+  if(visible()&&activity)activity.innerHTML=activityBar('Обновляем данные профиля');
   try{await sync(false);}catch{}
-  if(epoch!==accountEpoch)return;
+  if(epoch!==accountEpoch||!visible())return;
   showDialog(dialogTitle('Результат · аккаунт '+slot)+generatorReport(data.generation)+`<div class='dialog-actions'>${button('close-dialog','Закрыть','light')}</div>`);
   const report=dialog.querySelector?.('.generator-report');if(report)report.open=true;
  }catch(err){
   if(epoch!==accountEpoch||err.code==='ACCOUNT_CHANGED'||err.status===401)return;
   let recovered=null;
+  if(visible()&&activity)activity.innerHTML=activityBar('Проверяем результат без повторной отправки');
   try{recovered=(await api('/api/account/profile/generate/'+encodeURIComponent(requestId))).generation;}catch{}
   if(epoch!==accountEpoch)return;
+  if(!visible()){if(recovered){state.profile_generation=recovered;generationPendingId='';}return;}
   if(recovered){state.profile_generation=recovered;generationPendingId='';showDialog(dialogTitle('Результат · аккаунт '+slot)+generatorReport(recovered)+`<div class='dialog-actions'>${button('close-dialog','Закрыть','light')}</div>`);const report=dialog.querySelector?.('.generator-report');if(report)report.open=true;}
   else showDialog(dialogTitle('Генерация · аккаунт '+slot)+`<p class='inline-error' role='alert'>${esc(err.message)}${err.hint?' '+esc(err.hint):''}</p><p>Проверьте профиль. Повторное нажатие использует тот же запрос и не повторяет подтверждённые изменения.</p><div class='dialog-actions'>${button('close-dialog','Закрыть','light')}</div>`);
  }finally{profileBusy=false;if(epoch===accountEpoch&&page==='account')render();lockProfileForms(page==='account'&&!state.account?.profile_loaded);}
 }
 function accountPage(){
  let body;
- if(state.account){body=`<h2>Аккаунт ${accountSlot} · Профиль Telegram</h2><p class='form-intro'>Изменения сохраняются в вашем аккаунте Telegram.</p><div class='connected-account'><span class='avatar' data-profile-avatar>${profileAvatar()}</span><div><h3 id='profile-current-name'>${esc(state.account.name)}</h3><p id='profile-current-username'>${state.account.username?'@'+esc(state.account.username):'ID '+esc(state.account.user_id)}</p></div></div><div class='profile-toolbar'>${state.dialogs_version===1?button('dm-open','Диалоги','light dm-open','','chat'):''}${button('refresh-profile','Обновить из Telegram','light','','refresh')}${button('recovery-open','Разморозка','light','','lock')}${generatorFeatures()?`<div id='profile-generator-controls' class='profile-generator-controls'>${generatorControls()}</div>`:''}<span id='profile-loading' role='status'>${profileLoading?'Проверяем профиль…':''}</span></div><div id='profile-error' class='inline-error' role='alert'></div><div id='profile-generator-status'>${generatorReport()}</div>${profileSections()}<div class='notice'>${icon('lock')}<span>Создана отдельная сессия ZAVOD 2.0. Её можно завершить здесь или в разделе «Устройства» в Telegram.</span></div><p class='form-intro'>Подключён ${esc(date(state.account.created_at))}. Архив tdata после импорта удалён.</p>${button('confirm-disconnect','Отключить аккаунт','danger','','logout')}`;}
+ if(state.account){body=`<h2>Аккаунт ${accountSlot} · Профиль Telegram</h2><p class='form-intro'>Изменения сохраняются в вашем аккаунте Telegram.</p><div class='connected-account'><span class='avatar' data-profile-avatar>${profileAvatar()}</span><div><h3 id='profile-current-name'>${esc(state.account.name)}</h3><p id='profile-current-username'>${state.account.username?'@'+esc(state.account.username):'ID '+esc(state.account.user_id)}</p></div></div><div class='profile-toolbar'>${state.dialogs_version===1?button('dm-open','Диалоги','light dm-open','','chat'):''}${button('refresh-profile','Обновить из Telegram','light','','refresh')}${button('recovery-open','Разморозка','light','','lock')}${generatorFeatures()?`<div id='profile-generator-controls' class='profile-generator-controls'>${generatorControls()}</div>`:''}<span id='profile-loading' role='status'>${profileLoading?activityBar('Проверяем профиль…'):''}</span></div><div id='profile-error' class='inline-error' role='alert'></div><div id='profile-generator-status'>${generatorReport()}</div>${profileSections()}<div class='notice'>${icon('lock')}<span>Создана отдельная сессия ZAVOD 2.0. Её можно завершить здесь или в разделе «Устройства» в Telegram.</span></div><p class='form-intro'>Подключён ${esc(date(state.account.created_at))}. Архив tdata после импорта удалён.</p>${button('confirm-disconnect','Отключить аккаунт','danger','','logout')}`;}
  else body=`<h2>Аккаунт ${accountSlot} · Подключение через tdata</h2><p class='form-intro'>Загрузите ZIP с папкой tdata. Из архива будет выбран активный аккаунт Telegram Desktop.</p>${!server?`<div class='notice warning'>${icon('cloud')}<span>Импорт откроется после запуска сервера. В предпросмотре файлы не загружаются и данные аккаунта не запрашиваются.</span></div>`:''}<form id='tdata-form'><fieldset ${!server?'disabled':''}><label class='field'><span>Архив tdata</span><input name='file' type='file' accept='.zip,application/zip' required><small>ZIP до 20 МБ. Файлы авторизации без кэша и медиа.</small></label>${!state.telegram_api_configured?`<div class='field-row'><label class='field'><span>API ID</span><input name='api_id' type='text' inputmode='numeric' pattern='[0-9]+' placeholder='12345678' required autocomplete='off'></label><label class='field'><span>API Hash</span><input name='api_hash' type='password' placeholder='32 символа' minlength='32' maxlength='32' required autocomplete='off'></label></div><p class='links-inline'>Параметры своего приложения: <a href='https://my.telegram.org/apps' target='_blank' rel='noopener noreferrer'>my.telegram.org</a>. Их достаточно ввести при подключении.</p>`:''}${state.telegram_api_mode==='public'?`<div class='notice'>${icon('info')}<span>Доступны опубликованные параметры Telegram Desktop. Для рабочего приложения Telegram требует собственные API ID и API Hash; инструкция находится в блоке «Быстрый доступ».</span></div>`:''}${state.telegram_api_configured?`<details ${state.telegram_api_mode==='public'?'open':''}><summary>Свои API ID и API Hash</summary><div class='field-row'><label class='field'><span>API ID</span><input name='api_id' type='text' inputmode='numeric' pattern='[0-9]+' placeholder='Оставить по умолчанию' autocomplete='off'></label><label class='field'><span>API Hash</span><input name='api_hash' type='password' placeholder='Оставить по умолчанию' minlength='32' maxlength='32' autocomplete='off'></label></div><p class='links-inline'>Параметры собственного приложения можно бесплатно получить с телефона на <a href='https://my.telegram.org/apps' target='_blank' rel='noopener noreferrer'>my.telegram.org</a>.</p></details>`:''}<details><summary>Пароли, если они установлены</summary><label class='field'><span>Код-пароль Telegram Desktop</span><input name='passcode' type='password' autocomplete='off' maxlength='512' placeholder='Если tdata зашифрована'><small>Локальный код-пароль исходного Telegram Desktop.</small></label><label class='field'><span>Пароль двухэтапной проверки</span><input name='password' type='password' autocomplete='off' maxlength='512' placeholder='Если включена в Telegram'><small>Нужен Telegram для создания отдельной облачной сессии.</small></label></details><div id='import-error' class='inline-error' role='alert'></div><div class='form-bottom'><small>Пароли и исходный архив не сохраняются после импорта.</small><button type='submit' class='btn primary'>${icon('lock')}Подключить аккаунт</button></div></fieldset></form>`;
  const panes=`<div class='account-tabs' role='group' aria-label='Настройки аккаунта'>${button('account-pane',state.account?'Профиль':'Подключение',accountPane==='profile'?'primary':'light',"data-pane='profile'")}${button('account-pane','Прокси',accountPane==='proxy'?'primary':'light',"data-pane='proxy'")}${state.account?button('go-channels','Каналы','light','','chat'):''}</div>`;
  return title('УПРАВЛЕНИЕ TELEGRAM','Аккаунты',`${connectedAccounts().length} из ${accountLimit()} подключено. Выбран аккаунт ${accountSlot}.`,button('add-account','Добавить аккаунт','primary',`${connectedAccounts().length>=accountLimit()?'disabled':''}`,'plus'))+accountCards()+panes+workSchedulePanel()+discoveryPanel()+reactionPacingPanel()+(accountPane==='proxy'?`<section class='card proxy-card' id='proxy-section'>${proxySection()}</section>`:`<div class='account-grid'><section class='card'>${body}</section><aside class='card account-help'><h2>Быстрый доступ</h2>${apiSetupGuide()}<p>Выбранный аккаунт виден в верхней панели. Здесь вы редактируете только его профиль.</p><div class='quick-actions'>${button('go-sources','Добавить чаты','light','','chat')}${button('go-channels','Создать канал','light','','plus')}${button('go-jobs','Открыть задания','light','','jobs')}</div><details><summary>Подключение и хранение</summary><p>Сессии хранятся зашифрованно. Исходный архив tdata и пароли после импорта удаляются. При отключении удаляются сессия и аудитория выбранного аккаунта.</p></details></aside></div>`)+(server?`<div class='footer-logout'>${state.auth_mode==='chatgpt'?`<a class='btn light' href='/signout-with-chatgpt?return_to=%2F' target='_top'>${icon('logout')}Выйти из панели</a>`:button('logout','Выйти из панели','light','','logout')}</div>`:'');
 }
 
-function showDialog(content,login=false){dialogViewer.clear(false);delete dialog.dataset.task;delete dialog.dataset.chatReport;delete dialog.dataset.bulkToken;dialog.innerHTML=`<div class='dialog-inner'>${content}</div>`;dialog.dataset.login=login?'true':'false';if(!dialog.open)dialog.showModal();}
+function showDialog(content,login=false){dialogViewer.clear(false);delete dialog.dataset.generation;delete dialog.dataset.task;delete dialog.dataset.chatReport;delete dialog.dataset.bulkToken;dialog.innerHTML=`<div class='dialog-inner'>${content}</div>`;dialog.dataset.login=login?'true':'false';if(!dialog.open)dialog.showModal();}
 function dialogTitle(t){return `<div class='dialog-title'><h2>${t}</h2><button type='button' class='round-btn' data-action='close-dialog' aria-label='Закрыть'>${icon('close')}</button></div>`;}
 function showLogin(){showDialog(`<div class='dialog-title'><h2>Вход в личную панель</h2></div><p>Введите пароль, заданный при запуске сервера.</p><form id='login-form'><label class='field'><span>Пароль панели</span><input name='password' type='password' autocomplete='current-password' required autofocus></label><div id='login-error' class='inline-error' role='alert'></div><button class='btn primary' type='submit'>Войти в панель</button></form>`,true);}
 function addSource(){showDialog(dialogTitle('Добавить чат')+`<p>Укажите группу, к которой есть доступ у подключённого аккаунта.</p><form id='source-form'><label class='field'><span>Ссылка или username группы</span><input name='ref' placeholder='t.me/название_группы' required maxlength='200' autocomplete='off' autocapitalize='off'></label><label class='mode-choice'><input type='radio' name='mode' value='members' checked><span><strong>Участники группы</strong><small>Люди из доступного аккаунту списка участников.</small></span></label><label class='mode-choice'><input type='radio' name='mode' value='authors'><span><strong>Авторы сообщений</strong><small>Авторы из доступной переписки, до 5 000 последних сообщений.</small></span></label><label class='field' style='margin-top:19px'><span>Сколько людей собрать</span><input name='max_users' type='number' inputmode='numeric' min='1' max='5000' value='300' required><small>Начните с небольшой аудитории. Проверка историй запускается в этом же задании.</small></label><div id='source-error' class='inline-error' role='alert'></div><div class='dialog-actions'>${button('close-dialog','Отмена','light')}<button class='btn primary' type='submit'>Добавить чат</button></div></form>`);}
@@ -1036,7 +1155,7 @@ function connectionIssue(status,delay){
  const attempt=++bootRetries;
  const wait=signIn?0:delay??Math.min(60000,5000*2**Math.floor((attempt-1)/3));
  bootRetryAt=Date.now()+wait;
- app.innerHTML=`<div class='boot connection-state' data-connection-state='${signIn?'signin':waking?'waking':'unavailable'}'><span class='brand-mark'>Z</span><h1>${heading}</h1><p>${message}</p>${signIn?`<a class='btn primary' href='/signin-with-chatgpt?return_to=%2F' target='_top'>Войти через ChatGPT</a>`:`<p class='connection-retry' role='status'>Нажимать «Повторить» не нужно.</p>${backendWakeUrl?`<button class='btn light' type='button' data-action='wake-server'>Открыть запуск сервера</button>`:''}`}</div>`;
+ app.innerHTML=`<div class='boot connection-state' data-connection-state='${signIn?'signin':waking?'waking':'unavailable'}'><span class='brand-mark'>Z</span><h1>${heading}</h1><p>${message}</p>${signIn?'':progressTrack('Ждём подключения')}${signIn?`<a class='btn primary' href='/signin-with-chatgpt?return_to=%2F' target='_top'>Войти через ChatGPT</a>`:`<p class='connection-retry' role='status'>Нажимать «Повторить» не нужно.</p>${backendWakeUrl?`<button class='btn light' type='button' data-action='wake-server'>Открыть запуск сервера</button>`:''}`}</div>`;
  scheduleBoot();
 }
 function hostingPause(resumeAfter){
@@ -1062,10 +1181,13 @@ function startPolling(){
   finally{polling=false;}
  },5000);
 }
+function bootStage(text,step){
+ app.innerHTML=`<div class='boot'><span class='brand-mark'>Z</span><div class="boot-stage" role="status">${stepBar(text,step,3)}</div></div>`;
+}
 async function boot(){
  if(booting||Date.now()<bootRetryAt||document.visibilityState==='hidden')return;
  clearTimeout(bootTimer);bootTimer=null;booting=true;connectionPending=true;
- app.innerHTML=`<div class='boot'><span class='brand-mark'>Z</span><p>Подключаемся к рабочему серверу…</p></div>`;
+ bootStage('Подключаемся к рабочему серверу…',1);
  try{
   wakeBackendFromBrowser();
   const controller=new AbortController();
@@ -1082,8 +1204,10 @@ async function boot(){
   server=true;
   if(h.ready===false){connectionIssue('waking');return;}
   try{
+   bootStage('Проверяем доступ к панели',2);
    const d=await api('/api/auth/me',{authPrompt:false});
    csrf=d.csrf;
+   bootStage('Загружаем аккаунты и задания',3);
    const nextState=await api('/api/state',{authPrompt:false});
    state=verifyServerState(nextState);authenticated=true;
   }catch(err){

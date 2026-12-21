@@ -91,9 +91,9 @@ def login(client):
 
 def account(db,config,*,reactions=True):
     db.execute('INSERT INTO account VALUES(1,?,?,?,?,?)',('90000','Мой аккаунт','my_account',config.cipher().encrypt(b'secret-session'),now()))
-    # Legacy reaction tests opt in explicitly; production defaults remain off.
+    # None exercises the untouched production default. False is an explicit opt-out.
     from app.account_safety import set_reactions
-    set_reactions(db,reactions)
+    if reactions is not None:set_reactions(db,reactions)
 
 
 def source(db):

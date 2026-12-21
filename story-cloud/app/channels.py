@@ -11,6 +11,7 @@ from .account_safety import require_active, protect
 from .reaction_limits import record_flood_wait
 from .db import now
 from .snapshot import SnapshotError
+from .progress import mark_stage
 from .channel_posts import parse_post_links
 
 
@@ -51,6 +52,7 @@ async def create_channel(db,gateway,storage,title,about,username,pin,request_id,
                 raise AccountAccessError('CHANNEL_RESULT_MISSING','Результат создания недоступен. Проверьте Telegram.')
     if channel is None:
         require_active(db)
+        mark_stage('availability')
         await gateway.check_channel_username(username)
         db.execute("INSERT INTO channel_requests VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status='creating',fingerprint=excluded.fingerprint,result='{}'",
                    (request_id,fingerprint,'{}','creating',now()))
@@ -58,6 +60,7 @@ async def create_channel(db,gateway,storage,title,about,username,pin,request_id,
             await storage.flush()
         generation=getattr(storage,'restore_generation',0)
         try:
+            mark_stage('create')
             channel=await gateway.create_channel(title,about)
             if storage and (not storage.ready or generation!=storage.restore_generation):
                 raise SnapshotError('Канал мог быть создан. Проверьте Telegram перед повтором.')
@@ -90,8 +93,10 @@ async def create_channel(db,gateway,storage,title,about,username,pin,request_id,
     warning=''
     pinned=False
     try:
+        mark_stage('address')
         await gateway.channel_username(channel['id'],username)
         if pin:
+            mark_stage('pin')
             await gateway.pin_channel(channel['id'])
             pinned=True
     except Exception as exc:

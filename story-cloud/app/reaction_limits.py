@@ -9,7 +9,7 @@ import uuid
 from . import db as _clock
 from .policy import WINDOW_SECONDS
 
-DEFAULT_SETTINGS={'minute_limit':6,'hour_limit':60,'interval_seconds':10}
+DEFAULT_SETTINGS={'minute_limit':1,'hour_limit':7,'interval_seconds':10}
 SETTING_BOUNDS={'minute_limit':(1,30),'hour_limit':(1,777),'interval_seconds':(1,300)}
 RECOVERY_STEP=900
 

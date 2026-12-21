@@ -4,7 +4,7 @@ from contextvars import ContextVar
 
 from . import db as _clock
 
-DEFAULT_SETTINGS = {'hour_limit': 300, 'day_limit': 1500, 'cache_seconds': 120}
+DEFAULT_SETTINGS = {'hour_limit': 300, 'day_limit': 2500, 'cache_seconds': 120}
 BOUNDS = {'hour_limit': (1, 3000), 'day_limit': (1, 10000), 'cache_seconds': (0, 600)}
 CACHE_LIMIT = 2000
 RPC_GUARD = ContextVar('zavod_discovery_rpc_guard', default=None)

@@ -28,6 +28,7 @@ from .config import Config
 from .db import DB, now
 from .accounts import AccountHub, MAX_ACCOUNTS
 from .dialogs import DialogReader
+from .progress import Operations, mark_stage
 from .channels import create_channel as create_owned_channel, sync_channels
 from .account_appeal import begin_appeal, stop_appeal, public_appeal
 from .reaction_limits import pacing_budget, save_settings as save_reaction_settings, record_flood_wait
@@ -229,6 +230,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
     storage=hub.storage
     worker=hub.workers[1]
     dialogs=DialogReader()
+    operations=Operations()
     for item in hub.gateways.values():
         item.account_lookup=hub.find_user
     # An unprivileged readiness document may be embedded only by the configured
@@ -282,17 +284,20 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
     async def headers(request,call_next):
         if storage and not storage.ready and request.url.path.startswith('/api/') and request.url.path!='/api/auth/me':
             return JSONResponse({'detail':'Бесплатный сервер восстанавливается. Подождите около минуты.'},status_code=503)
+        login=None
         if request.url.path.startswith('/api/') and request.url.path!='/api/auth/login' and request.method not in ('GET','HEAD','OPTIONS'):
             try:
-                authenticated(request)
+                login=authenticated(request)
             except HTTPException as exc:
                 return JSONResponse({'detail':exc.detail},status_code=exc.status_code)
-        response=await call_next(request)
-        if storage and request.url.path.startswith('/api/') and request.method not in ('GET','HEAD','OPTIONS') and response.status_code<400:
-            try:
-                await storage.flush()
-            except SnapshotError as exc:
-                return JSONResponse({'detail':str(exc)},status_code=503)
+        with operations.track(request,db.slot,login):
+            response=await call_next(request)
+            if storage and request.url.path.startswith('/api/') and request.method not in ('GET','HEAD','OPTIONS') and response.status_code<400:
+                try:
+                    mark_stage('save')
+                    await storage.flush()
+                except SnapshotError as exc:
+                    return JSONResponse({'detail':str(exc)},status_code=503)
         response.headers.setdefault('Cache-Control','no-store')
         response.headers['X-Content-Type-Options']='nosniff'
         response.headers['Referrer-Policy']='no-referrer'
@@ -400,6 +405,10 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
     def accounts(login=Depends(authenticated)):
         return {'accounts':hub.public_accounts(),'active_account':db.slot,'max_accounts':MAX_ACCOUNTS}
 
+    @app.get('/api/account/progress')
+    async def current_progress(request: Request,login=Depends(authenticated)):
+        return {'active_account':db.slot,'progress':operations.read(request,db.slot,login,gateway)}
+
     @app.get('/api/state')
     def state(request: Request,login=Depends(authenticated)):
         counts=db.one("SELECT COUNT(*) people,COALESCE(SUM(EXISTS(SELECT 1 FROM json_each(p.stories) s WHERE json_extract(s.value,'$.expires')>?)),0) active FROM people p",(now(),))
@@ -453,7 +462,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 'max_file_chats':MAX_FILE_CHATS,'task_delete_version':1,
                 'discovery_version':1,'discovery':discovery_state(db),
                 'task_bulk_version':1,'chat_report_version':1,'reaction_report_version':1,
-                'dashboard_version':2,'profile_generator_version':2,'anime_version':1,'dialogs_version':1,'profile_generation':latest_generation(db),
+                'dashboard_version':2,'profile_generator_version':2,'progress_version':1,'anime_version':1,'dialogs_version':1,'profile_generation':latest_generation(db),
                 'reaction_reason_labels':REACTION_REASONS,
                 'stats':{'people':counts['people'],'active':counts['active'],'views_24h':budget['confirmed']},
                 'view_budget':budget,'reaction_limit_24h':REACTION_LIMIT_24H,'reaction_policy_version':REACTION_POLICY_VERSION,
@@ -521,6 +530,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
         if len(passcode)>512 or len(password)>512:
             raise HTTPException(400,'Слишком длинный пароль.')
         stage = 'archive_read'
+        mark_stage(stage)
         try:
             async with hub.import_lock, gateway.lock:
                 check_telegram_cooldown()
@@ -540,9 +550,11 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                     extracted=root/'tdata'
                     extracted.mkdir(mode=0o700)
                     stage = 'archive_extract'
+                    mark_stage(stage)
                     folder=await asyncio.to_thread(extract_tdata,archive,extracted)
                     async with asyncio.timeout(90):
                         stage = 'gateway'
+                        mark_stage(stage)
                         gateway.import_stage = 'desktop_read'
                         await gateway.import_tdata(folder,api_id,api_hash,passcode,password)
         except HTTPException:

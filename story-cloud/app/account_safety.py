@@ -17,7 +17,7 @@ def state(db):
     account=db.account()
     row=db.one('SELECT * FROM account_safety WHERE account_id=?',(account['user_id'],)) if account else None
     return row or {'status':'active','code':'','message':'','appeal_url':'','delete_at':0,
-                   'checked_at':0,'next_check':0,'watch_until':0,'reactions_enabled':0,'failures':0,'revision':0,'view_failures':0,'reaction_failures':0}
+                   'checked_at':0,'next_check':0,'watch_until':0,'reactions_enabled':int(bool(account)),'failures':0,'revision':0,'view_failures':0,'reaction_failures':0}
 
 
 def public_state(db):
@@ -30,7 +30,7 @@ def public_state(db):
 def ensure_row(db):
     account=db.account()
     if not account:raise AccountAccessError('ACCOUNT_REQUIRED','Сначала подключите аккаунт.')
-    db.execute('INSERT OR IGNORE INTO account_safety(account_id) VALUES(?)',(account['user_id'],))
+    db.execute('INSERT OR IGNORE INTO account_safety(account_id,reactions_enabled) VALUES(?,1)',(account['user_id'],))
     return account['user_id']
 
 

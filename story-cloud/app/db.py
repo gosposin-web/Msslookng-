@@ -381,6 +381,19 @@ class DB:
             SELECT user_id,'restricted','ACCOUNT_CHECK_REQUIRED','Ранее аккаунт был остановлен. Проверьте восстановление в разделе «Разморозка».'
             FROM account WHERE EXISTS(SELECT 1 FROM jobs WHERE status='paused' AND pause_reason='account')""")
         self.adopt_source_imports()
+        # A wait computed with the former daily default may be stale. Retain
+        # actual usage, explicit settings, Telegram deadlines and manual pauses.
+        if self.one("""SELECT 1 FROM jobs WHERE hidden=0 AND status='waiting'
+                AND pause_reason='discovery_budget' AND next_run>?
+                AND NOT EXISTS(SELECT 1 FROM runtime WHERE key='discovery_day_limit') LIMIT 1""",(now(),)):
+            from .discovery import state as discovery_state
+            budget=discovery_state(self)
+            if budget['available']:
+                stamp=now()
+                self.execute("""UPDATE jobs SET next_run=MAX(?,COALESCE(
+                    (SELECT value FROM runtime WHERE key='telegram_wait_until'),0)),updated_at=?
+                    WHERE hidden=0 AND status='waiting' AND pause_reason='discovery_budget' AND next_run>?""",
+                    (stamp,stamp,stamp))
         # Discovery/checking has no Telegram side effect. Preserve deliberate
         # user pauses, but resume safe read steps interrupted by a server restart.
         self.execute("""UPDATE jobs SET status='queued',message='Поиск историй продолжен после перезапуска.',updated_at=?

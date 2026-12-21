@@ -16,7 +16,7 @@ from test_zavod_features import target
 
 
 @pytest.mark.asyncio
-async def test_default_reactions_off_avoids_target_premium_lookups_and_reactions(setup):
+async def test_explicit_reactions_off_avoids_target_premium_lookups_and_reactions(setup):
     client,db,gw,worker,config=setup;account(db,config,reactions=False);target(db,gw);login(client)
     async def forbidden(*args,**kwargs):raise AssertionError('No reaction-related Telegram calls')
     gw.premium_for_person=forbidden;gw.react_story=forbidden

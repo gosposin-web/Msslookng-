@@ -20,6 +20,7 @@ from .db import now
 from .illustrated_avatar import render as draw_avatar
 from .reaction_limits import record_flood_wait
 from .snapshot import SnapshotError
+from .progress import mark_stage
 from .telegram import PROFILE_GUARD
 
 COOLDOWN = 600
@@ -140,10 +141,12 @@ async def generate(db, gateway, storage, request_id):
 async def _apply(db,gateway,storage,request_id,uid,last,generation,guard,durable):
     guard()
     require_active(db)
+    mark_stage('profile')
     profile = await gateway.read_profile()
     guard()
     plan = plan_for(profile,last)
     # All expensive image validation happens before the first profile mutation.
+    mark_stage('avatar')
     photo, thumbnail = await asyncio.to_thread(avatar,plan['avatar'])
     guard()
     value = {'plan':plan,'steps':{field:{'status':'pending','message':''} for field in FIELDS},'message':''}
@@ -152,6 +155,7 @@ async def _apply(db,gateway,storage,request_id,uid,last,generation,guard,durable
                    (json.dumps(value,ensure_ascii=False),status,now(),request_id,uid))
 
     # Check up to three generated names; no username enumeration or endless retry.
+    mark_stage('availability')
     for attempt in range(3):
         await durable()
         require_active(db)
@@ -177,6 +181,7 @@ async def _apply(db,gateway,storage,request_id,uid,last,generation,guard,durable
         try:
             guard()
             require_active(db)
+            mark_stage(field)
             value['steps'][field]={'status':'sending','message':''};save()
             await durable()
             require_active(db)
