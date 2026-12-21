@@ -27,6 +27,7 @@ from .archive import ArchiveError, MAX_UPLOAD, extract_tdata
 from .config import Config
 from .db import DB, now
 from .accounts import AccountHub, MAX_ACCOUNTS
+from .dialogs import DialogReader
 from .channels import create_channel as create_owned_channel, sync_channels
 from .account_appeal import begin_appeal, stop_appeal, public_appeal
 from .reaction_limits import pacing_budget, save_settings as save_reaction_settings, record_flood_wait
@@ -227,6 +228,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
     gateway=hub.proxy('gateways')
     storage=hub.storage
     worker=hub.workers[1]
+    dialogs=DialogReader()
     for item in hub.gateways.values():
         item.account_lookup=hub.find_user
     # An unprivileged readiness document may be embedded only by the configured
@@ -451,7 +453,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 'max_file_chats':MAX_FILE_CHATS,'task_delete_version':1,
                 'discovery_version':1,'discovery':discovery_state(db),
                 'task_bulk_version':1,'chat_report_version':1,'reaction_report_version':1,
-                'dashboard_version':2,'profile_generator_version':2,'profile_generation':latest_generation(db),
+                'dashboard_version':2,'profile_generator_version':2,'anime_version':1,'dialogs_version':1,'profile_generation':latest_generation(db),
                 'reaction_reason_labels':REACTION_REASONS,
                 'stats':{'people':counts['people'],'active':counts['active'],'views_24h':budget['confirmed']},
                 'view_budget':budget,'reaction_limit_24h':REACTION_LIMIT_24H,'reaction_policy_version':REACTION_POLICY_VERSION,
@@ -585,7 +587,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
             async with asyncio.timeout(wait):
                 await gateway.lock.acquire()
         except TimeoutError:
-            raise HTTPException(409,'Аккаунт занят. Дождитесь окончания действия и повторите генерацию.') from None
+            raise HTTPException(409,'Аккаунт занят. Дождитесь окончания действия и попробуйте ещё раз.') from None
         try:yield
         finally:gateway.lock.release()
 
@@ -624,6 +626,33 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
             raise HTTPException(503,str(exc)) from None
         except Exception as exc:
             return error_response(exc)
+
+    @app.get('/api/account/dialogs/{kind}')
+    async def read_dialogs(kind: Literal['inbox','archive','history'], request: Request,
+                           login=Depends(authenticated)):
+        check_origin(request)
+        if config.bridge_secret and login['token_hash'] != 'bridge':
+            raise HTTPException(403,'Откройте диалоги через личную панель.')
+        if not hmac.compare_digest(request.headers.get('x-csrf-token','').encode(),login['csrf'].encode()):
+            raise HTTPException(403,'Обновите страницу и заново откройте диалоги.')
+        owner=request.headers.get('x-story-dialog-owner','')
+        ref=request.headers.get('x-story-dialog','')
+        if request.headers.get('x-story-account') != str(db.slot) or not owner:
+            raise HTTPException(400,'Выберите аккаунт для просмотра диалогов.')
+        if (ref or kind=='history') and not re.fullmatch(r'[A-Za-z0-9_-]{32}',ref):
+            raise HTTPException(400,'Откройте диалог через список аккаунта.')
+
+        async def read():
+            account=db.account()
+            if owner!=str(account['user_id']):
+                raise HTTPException(409,'Аккаунт изменился. Обновите список диалогов.')
+            require_active(db)
+            result=await dialogs.read(gateway,account,db.slot,login['csrf'],
+                                      getattr(storage,'restore_generation',0),kind,ref)
+            if db.account()['credential']!=account['credential']:
+                raise HTTPException(409,'Подключение изменилось. Откройте диалоги заново.')
+            return result
+        return await profile_action(read,result_key='page',timeout=25,wait_for_lock=4)
 
     @app.get('/api/account/profile')
     async def profile(login=Depends(authenticated)):

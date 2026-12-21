@@ -26,7 +26,7 @@ def effects(protocol):
             functions.account.UpdateUsernameRequest,functions.photos.UploadProfilePhotoRequest))]
 
 
-def test_one_click_changes_four_fields_preserves_link_and_replays_without_writes(panel):
+def test_one_click_changes_four_fields_removes_link_and_replays_without_writes(panel):
     client,app,protocol=panel;protocol.about='Мой канал https://t.me/synthetic_channel'
     key=str(uuid4());response=create(client,key)
     assert response.status_code==200,response.text
@@ -34,11 +34,11 @@ def test_one_click_changes_four_fields_preserves_link_and_replays_without_writes
     assert result['status']=='done' and all(s['status']=='done' for s in result['steps'].values())
     assert protocol.me.first_name==plan['first_name'] and protocol.me.last_name in generator.SURNAMES
     assert re.fullmatch(r'[a-z]+_[0-9a-f]{8}',protocol.me.username)
-    assert protocol.about.startswith('«') and 'https://t.me/synthetic_channel' in protocol.about and len(protocol.about)<=70
+    assert protocol.about in generator.BIOS and len(protocol.about)<=70
     assert 'ИИ' not in protocol.about and protocol.me.last_name in generator.SURNAMES
     base,emoji=protocol.me.first_name.rsplit(' ',1)
     assert base in {name for name,_ in generator.NAMES} and emoji in generator.EMOJIS
-    assert re.fullmatch(r'draw1_[0-9a-f]{32}',plan['avatar'])
+    assert re.fullmatch(r'anime1_[01][0-9a-f]{31}',plan['avatar'])
     assert len(effects(protocol))==4 and protocol.upload[:2]==b'\xff\xd8'
     repeated=create(client,key).json()['generation'];assert repeated['replayed'] and repeated['plan']==plan
     assert len(effects(protocol))==4
@@ -169,10 +169,31 @@ def test_avatar_auth_etag_csrf_and_disconnect_cleanup(panel):
     client.cookies.clear();assert client.get(url).status_code==401
 
 
-def test_long_existing_link_is_never_silently_discarded():
-    with pytest.raises(AccountAccessError):generator.plan_for({'about':'https://example.test/'+('x'*65)})
-    result=generator.plan_for({'personal_channel':{'username':'synthetic_channel'}})
-    assert 't.me/synthetic_channel' in result['about'] and result['preserved_link']=='t.me/synthetic_channel'
+def test_bio_has_no_quotes_or_links_even_with_an_existing_link_or_channel():
+    for phrase in generator.BIOS:
+        assert re.fullmatch(r'[А-Яа-яЁё ,.!—-]+', phrase)
+        assert not re.search(r'[«»"@/:·]|\w\.\w', phrase)
+    for profile in ({'about':'https://example.test/'+('x'*65)}, {'about':'«Елена» · t.me/id12345678'},
+                    {'about':'@synthetic'}, {'personal_channel_username':'another_channel'},
+                    {'personal_channel':{'username':'synthetic_channel'}}):
+        assert generator.plan_for(profile)['about'] in generator.BIOS
+
+
+def test_all_anime_tiles_are_distinct_square_photos_with_stable_preview():
+    import io
+    from PIL import Image
+    ids = [f'anime1_{i:02x}'+ '0'*30 for i in range(32)]
+    images = [generator.avatar(identifier) for identifier in ids]
+    assert len({photo for photo,_ in images}) == len(ids)
+    assert generator.avatar(ids[0]) == images[0]
+    for photo, preview in images:
+        with Image.open(io.BytesIO(photo)) as picture:
+            assert picture.width == picture.height >= 256 and picture.format == 'JPEG'
+        with Image.open(io.BytesIO(preview)) as picture:
+            assert picture.size == (256, 256)
+    for value in ('anime1_20'+'0'*30, 'anime1_../', 'anime1_'+'0'*31):
+        with pytest.raises(AccountAccessError):
+            generator.avatar(value)
 
 
 @pytest.mark.asyncio
@@ -207,7 +228,7 @@ def test_missing_bio_ack_is_uncertain_and_does_not_trigger_the_remaining_fields(
     key=str(uuid4());result=create(client,key).json()['generation']
     assert result['status']=='uncertain' and result['steps']['about']['status']=='uncertain'
     assert all(result['steps'][f]['status']=='skipped' for f in ('name','username','photo'))
-    assert len(effects(protocol))==1 and protocol.about.startswith('«')
+    assert len(effects(protocol))==1 and protocol.about in generator.BIOS
     create(client,key);assert len(effects(protocol))==1
 
 
@@ -225,7 +246,7 @@ async def test_restore_during_profile_ack_cannot_write_into_the_new_snapshot(pan
         return result
     monkeypatch.setattr(ProtocolClient,'__call__',restored)
     with pytest.raises(SnapshotError):await generator.generate(db,app.state.gateway,store,str(uuid4()))
-    assert 2 not in writes and protocol.about.startswith('«')
+    assert 2 not in writes and protocol.about in generator.BIOS
     assert db.public_account()['about']=='' and len(effects(protocol))==1
     assert PROFILE_GUARD.get() is None
 
@@ -259,11 +280,11 @@ def test_restriction_after_positive_name_ack_preserves_confirmation_and_stops_ne
     assert result['steps']['photo']['status']=='skipped'
 
 
-def test_new_plans_use_fresh_drawing_seeds_and_keep_quotes_separate_from_character_names():
+def test_new_plans_use_distinct_receipts_and_plain_bios():
     plans=[generator.plan_for({}) for _ in range(40)]
     assert len({plan['avatar'] for plan in plans})==40
-    assert all(re.fullmatch(r'draw1_[0-9a-f]{32}',p['avatar']) for p in plans)
-    assert all(p['about'].startswith('«') and 'ИИ' not in p['about'] and 'персонаж' not in p['about'] for p in plans)
+    assert all(re.fullmatch(r'anime1_[01][0-9a-f]{31}',p['avatar']) for p in plans)
+    assert all(p['about'] in generator.BIOS and 'ИИ' not in p['about'] and 'персонаж' not in p['about'] for p in plans)
     assert all(p['last_name'] in generator.SURNAMES and len(p['last_name'])<=64 for p in plans)
     assert all(p['first_name'].rsplit(' ',1)[0] in {name for name,_ in generator.NAMES} and p['first_name'].rsplit(' ',1)[1] in generator.EMOJIS for p in plans)
     assert all('виртуальн' not in (p['first_name']+' '+p['last_name']+' '+p['about']).lower() for p in plans)
@@ -327,7 +348,7 @@ def test_russian_names_and_smileys_may_repeat_without_blocking_a_new_plan(monkey
     second=generator.plan_for({}, {'plan':first})
     assert first['first_name']==second['first_name']=='Алина ✊'
     assert first['last_name']==second['last_name']=='Чек био'
-    assert first['avatar']!=second['avatar']
+    assert first['avatar'][:9]!=second['avatar'][:9]
 
 
 def test_name_ack_must_confirm_the_emoji_as_well_as_the_call_to_action(panel,monkeypatch):

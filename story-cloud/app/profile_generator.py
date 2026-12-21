@@ -1,13 +1,17 @@
 """One selected account, four explicit fields, durable per-field outcomes.
 
-Avatars are newly drawn fictional adult characters. A generation is never
+Legacy drawings stay available for old receipts. A generation is never
 silently replayed after an uncertain write or a lost checkpoint generation.
 """
 import asyncio
+import io
 import json
 import re
 import secrets
 from functools import lru_cache
+from pathlib import Path
+
+from PIL import Image
 
 from .account_access import AccountAccessError, account_error
 from .account_safety import require_active, protect
@@ -30,9 +34,11 @@ NAMES = (('Алина', 'alina'), ('Анна', 'anna'), ('Мария', 'maria'),
 EMOJIS = ('✊', '😁', '😊', '✨', '🌸', '💫', '💛', '😌', '🌿', '🦋', '☀️', '😎')
 SURNAMES = ('Чек био', 'Смотри закреп', 'Чекни опис', 'Читай описание',
             'Загляни в био', 'Больше в описании')
-BIOS = ('«В каждом дне есть место хорошему»', '«Счастье складывается из мелочей»',
-        '«Сохраняй моменты, которые согревают»', '«Мечтам нужны маленькие шаги»',
-        '«Смотри на мир с любопытством»', '«Пусть сегодня будет чуть больше света»')
+BIOS = ('В каждом дне есть место хорошему', 'Счастье складывается из мелочей',
+        'Сохраняй моменты, которые согревают', 'Мечтам нужны маленькие шаги',
+        'Смотри на мир с любопытством', 'Пусть сегодня будет чуть больше света')
+ANIME_SHEET = Path(__file__).with_name('anime_v1.webp')
+ANIME_COUNT = 32
 REJECTED = frozenset({'USERNAME_OCCUPIED', 'USERNAME_INVALID', 'USERNAME_PURCHASE_AVAILABLE',
                      'USERNAME_NOT_MODIFIED', 'ABOUT_TOO_LONG', 'ABOUT_INVALID', 'FIRSTNAME_INVALID',
                      'PHOTO_SIZE', 'PHOTO_INVALID', 'PHOTO_TOO_SMALL', 'PHOTO_DIMENSIONS'})
@@ -40,8 +46,22 @@ REJECTED = frozenset({'USERNAME_OCCUPIED', 'USERNAME_INVALID', 'USERNAME_PURCHAS
 
 @lru_cache(maxsize=16)
 def avatar(identifier):
-    try:return prepare_avatar(draw_avatar(identifier))
-    except ValueError:
+    try:
+        if not identifier.startswith('anime1_'):
+            return prepare_avatar(draw_avatar(identifier))
+        if not re.fullmatch(r'anime1_[01][0-9a-f]{31}', identifier):
+            raise ValueError('invalid portrait')
+        row, column = divmod(int(identifier[7:9], 16), 4)
+        with Image.open(ANIME_SHEET) as sheet:
+            side = sheet.width // 4
+            if sheet.size != (side * 4, side * 8):
+                raise ValueError('invalid sheet')
+            x, y = column * side, row * side
+            tile = sheet.crop((x+3, y+3, x+side-3, y+side-3))
+        buf = io.BytesIO()
+        tile.save(buf, 'PNG')
+        return prepare_avatar(buf.getvalue())
+    except (OSError, ValueError):
         raise AccountAccessError('AVATAR_NOT_FOUND', 'Изображение не найдено.') from None
 
 
@@ -78,18 +98,12 @@ def plan_for(profile, previous=None):
     first += ' '+secrets.choice(EMOJIS)
     suffix = secrets.choice(SURNAMES)
     about = secrets.choice(BIOS)
-    # Preserve the current public destination; never invent or silently replace it.
-    existing = str(profile.get('about') or '')
-    links = re.findall(r'(?:https?://|t\.me/)[^\s<>]+|@[A-Za-z][A-Za-z0-9_]{4,31}', existing)
-    channel = str(profile.get('personal_channel_username') or (profile.get('personal_channel') or {}).get('username') or '')
-    link = links[0] if links else ('t.me/'+channel if re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{4,31}',channel) else '')
-    if link:
-        if len(link)>70:
-            raise AccountAccessError('GENERATION_LINK_TOO_LONG', 'Ссылка не помещается в описание.', 'Сократите ссылку в описании перед генерацией; существующая ссылка сохранена.')
-        short = '«Живи ярче» · '+link
-        about = about+' · '+link if len(about+' · '+link)<=70 else short if len(short)<=70 else link
+    # Only the selected phrase goes into the bio. A pinned channel is separate.
+    old = (previous or {}).get('plan', {}).get('avatar', '')
+    choices = [i for i in range(ANIME_COUNT) if not old.startswith(f'anime1_{i:02x}')]
+    portrait = f'anime1_{secrets.choice(choices):02x}' + secrets.token_hex(15)
     return {'first_name': first, 'last_name': suffix, 'username': stem+'_'+secrets.token_hex(4),
-            'about': about, 'avatar': 'draw1_'+secrets.token_hex(16), 'preserved_link': link}
+            'about': about, 'avatar': portrait}
 
 
 async def generate(db, gateway, storage, request_id):

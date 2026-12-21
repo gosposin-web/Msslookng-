@@ -1461,3 +1461,91 @@ test('An actual account selection error is still visible',async()=>{
  await vm.runInContext('selectAccount(2)',h.context);
  assert.equal(h.elements['#toast'].textContent,'Сохранение временно недоступно.');
 });
+
+function withDialogs(handle){
+ return (path,count,options)=>{
+  if(path==='/api/state')return json(zavodTwoState(Number(options.headers['X-Story-Account']),{dialogs_version:1,anime_version:1}));
+  if(path.startsWith('/api/account/dialogs/'))return handle(path.split('/').pop(),options);
+  return zavodTwoResponder(path,count,options);
+ };
+}
+const dmPage=(items=[],next='',active_account=1)=>json({ok:true,page:{active_account,items,next}});
+const dmSample={title:'Анна <img src=x>',preview:'<script>private-preview</script>',key:'chat-1',ref:'x'.repeat(32),unread:2,at:1700000000};
+
+test('Profile viewer requires server support and stays idle until opened, with read-only scope and no cached chat content',async()=>{
+ const old=await harness(zavodTwoResponder);await old.clickAction('go-account');
+ assert.doesNotMatch(old.elements['#app'].innerHTML,/dm-open/);
+ const h=await harness(withDialogs((kind,options)=>{
+  if(kind==='inbox')return dmPage([dmSample]);
+  return dmPage([{id:1,text:'<img onerror=alert()>',at:1700000000,out:false,sender:'<b>Имя</b>'},
+    {id:2,text:'Свой текст',at:1700000010,out:true,media:'Фото',reply_to:1}],'n'.repeat(32));
+ }));
+ await h.clickAction('go-account');
+ const panel=h.elements['#app'].innerHTML;
+ assert.match(panel,/data-action='dm-open'/);assert.match(panel,/Аниме|аниме-портрет/);
+ assert.match(panel,/без кавычек и ссылок/);
+ assert(!h.requests.some(r=>r.path.includes('/dialogs/')));
+ const dialog=h.elements['#dialog'];
+ await h.clickAction('dm-open');
+ assert.match(dialog.innerHTML,/Анна &lt;img/);assert.doesNotMatch(dialog.innerHTML,/<script>|<img/);
+ assert.match(dialog.innerHTML,/Непрочитанных 2/);assert.match(dialog.innerHTML,/Архив/);
+ await h.clickAction('dm-chat',{id:'0'});
+ const req=h.requests.at(-1);
+ assert.equal(req.path,'/api/account/dialogs/history');assert.equal(req.options.method,undefined);
+ assert.equal(req.options.headers['X-Story-Account'],'1');assert.equal(req.options.headers['X-Story-Dialog-Owner'],'90001');
+ assert.equal(req.options.headers['X-CSRF-Token'],'test-csrf');assert.equal(req.options.headers['X-Story-Dialog'],dmSample.ref);
+ assert.equal(req.options.cache,'no-store');assert.equal(req.options.body,undefined);
+ assert.match(dialog.innerHTML,/dm-mine/);assert.match(dialog.innerHTML,/Свой текст/);
+ assert.match(dialog.innerHTML,/&lt;b&gt;Имя&lt;\/b&gt;/);assert.match(dialog.innerHTML,/Предыдущие сообщения/);
+ assert.match(dialog.innerHTML,/blockquote/);assert.doesNotMatch(dialog.innerHTML,/<img|<script|<textarea/);
+ assert(!vm.runInContext('[...readCache.keys()].some(k=>k.includes("dialogs"))',h.context));
+ const n=h.requests.length;await h.poll();assert.equal(h.requests.length,n);
+ await h.clickAction('dm-back');assert.match(dialog.innerHTML,/private-preview/);assert.doesNotMatch(dialog.innerHTML,/Свой текст/);
+ await h.clickAction('dm-close');assert.equal(dialog.innerHTML,'');assert(!dialog.open);
+});
+
+test('Inbox, archive, pagination, expired cursor recovery and tab hiding',async()=>{
+ const h=await harness(withDialogs((kind,{headers})=>{
+  const cursor=headers['X-Story-Dialog'];
+  if(kind==='inbox')return dmPage([]);
+  if(kind==='archive')return cursor?dmPage([dmSample,{...dmSample,key:'other',title:'Архивный чат'}]):dmPage([dmSample],'a'.repeat(32));
+  if(cursor==='o'.repeat(32))return dmPage([{id:2,text:'Старое'}]);
+  if(cursor==='e'.repeat(32))return json({detail:'Откройте список диалогов заново.',code:'DIALOG_EXPIRED'},400);
+  return dmPage([{id:3,text:'Новое'}],'o'.repeat(32));
+ }));
+ await h.clickAction('go-account');await h.clickAction('dm-open');const dialog=h.elements['#dialog'];
+ assert.match(dialog.innerHTML,/Нет доступных/);
+ await h.clickAction('dm-folder',{id:'archive'});await h.clickAction('dm-more');
+ assert.match(dialog.innerHTML,/Архивный чат/);assert.equal(dialog.innerHTML.match(/private-preview/g).length,2);
+ await h.clickAction('dm-chat',{id:'1'});await h.clickAction('dm-more');
+ assert.match(dialog.innerHTML,/Старое[\s\S]*Новое/);assert.doesNotMatch(dialog.innerHTML,/Предыдущие сообщения/);
+ await h.visibility('hidden');assert.equal(dialog.innerHTML,'');assert(!dialog.open);
+ const expired=await harness(withDialogs(kind=>kind==='history'?json({detail:'Откройте заново',code:'DIALOG_EXPIRED'},400):dmPage([dmSample])));
+ await expired.clickAction('go-account');await expired.clickAction('dm-open');await expired.clickAction('dm-chat',{id:'0'});
+ assert.match(expired.elements['#dialog'].innerHTML,/К списку/);await expired.clickAction('dm-retry');
+ assert.equal(expired.requests.at(-1).path,'/api/account/dialogs/inbox');
+});
+
+test('A late private response cannot appear on another account, or after returning to list',async()=>{
+ let release;
+ const h=await harness(withDialogs(kind=>kind==='inbox'?dmPage([dmSample]):new Promise(resolve=>{release=resolve;})));
+ await h.clickAction('go-account');await h.clickAction('dm-open');
+ const late=h.clickAction('dm-chat',{id:'0'});await h.settle();
+ await h.clickAction('dm-back');release(dmPage([{id:9,text:'secret-late'}]));await late;
+ assert.doesNotMatch(h.elements['#dialog'].innerHTML,/secret-late/);
+ const switching=h.clickAction('dm-chat',{id:'0'});await h.settle();
+ await h.changeField('account-picker','30');release(dmPage([{id:12,text:'secret-after-switch'}]));await switching;
+ assert.equal(h.elements['#dialog'].innerHTML,'');assert.equal(vm.runInContext('accountSlot',h.context),30);
+ const other=await harness(withDialogs(()=>dmPage([dmSample],'',30)));await other.clickAction('go-account');await other.clickAction('dm-open');
+ assert.doesNotMatch(other.elements['#dialog'].innerHTML,/private-preview/);
+ assert.match(other.elements['#dialog'].innerHTML,/Обновите список/);
+});
+
+test('Only known anime and legacy preview paths are used for generated profile images',async()=>{
+ const h=await harness(zavodTwoResponder);
+ const preview='/api/account/profile/generator/avatar/anime1_1'+'a'.repeat(31);
+ const html=vm.runInContext('generatorReport('+JSON.stringify(generatedProfile('test',{avatar_url:preview}))+')',h.context);
+ assert(html.includes(preview+'?account=1'));
+ const foreign=vm.runInContext('generatorReport('+JSON.stringify(generatedProfile('test',{avatar_url:'https://example.test'+preview}))+')',h.context);
+ assert.doesNotMatch(foreign,/<img/);
+});
