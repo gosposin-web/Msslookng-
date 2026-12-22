@@ -7,6 +7,8 @@ from telethon import errors
 
 from app.account_access import AccountAccessError
 from app.db import now
+from app.discovery import RPC_GUARD, state as discovery_state
+from app.telegram import Page, TelegramGateway
 from test_app import setup,account,source,tick
 
 
@@ -115,6 +117,159 @@ async def test_worker_diagnostic_omits_raw_error_and_source(setup,caplog,error,c
     assert all(value not in caplog.text for value in ('SYNTHETIC-PRIVATE-DETAIL','@test_group',jid))
     assert 'STEP_DEADLINE' not in caplog.text
     assert db.job(jid)['status']==('failed' if error is ValueError else 'waiting')
+
+
+@pytest.mark.asyncio
+async def test_successful_read_progress_breaks_the_error_streak(setup):
+    _,db,gateway,worker,config=setup
+    account(db,config);source(db)
+    jid=db.create_job('masslook',{'phase':'gather'},'source')
+    gateway.fail=ConnectionError()
+    for _ in range(3):
+        await tick(db,worker)
+    assert db.job(jid)['retries']==3
+    gateway.fail=None
+    await tick(db,worker)
+    assert db.job(jid)['collected']==2 and db.job(jid)['retries']==0
+    gateway.fail=ConnectionError()
+    await tick(db,worker)
+    assert db.job(jid)['status']=='waiting' and db.job(jid)['retries']==1
+    gateway.fail=None
+    async def empty(*args):return []
+    gateway.stories=empty
+    await tick(db,worker)
+    assert db.job(jid)['checked']==1 and db.job(jid)['retries']==0
+    assert not gateway.calls and not gateway.reactions
+
+
+@pytest.mark.asyncio
+async def test_cloud_wait_does_not_use_up_the_read_timeout(setup,monkeypatch):
+    _,db,gateway,worker,config=setup
+    account(db,config);source(db)
+    jid=db.create_job('masslook',{'phase':'gather'},'source')
+    monkeypatch.setattr('app.worker.STEP_DEADLINE_SECONDS',0.05)
+    events=[]
+    class Store:
+        ready=True;restore_generation=0
+        async def flush(self):
+            if RPC_GUARD.get():
+                await asyncio.sleep(0.09)
+                events.append('saved')
+    async def read(*args):
+        await RPC_GUARD.get()(1)
+        events.append('read')
+        return Page([],0,True,'Synthetic')
+    worker.storage=Store();gateway.gather=read
+    await tick(db,worker)
+    assert events==['saved','read']
+    assert db.job(jid)['retries']==0 and db.job(jid)['status']=='queued'
+    assert discovery_state(db)['hour_used']==1
+
+
+@pytest.mark.asyncio
+async def test_timed_out_read_save_is_bounded_and_keeps_the_chat(setup,monkeypatch,caplog):
+    _,db,gateway,worker,config=setup
+    account(db,config);source(db)
+    jid=db.create_job('masslook',{'phase':'gather'},'source')
+    monkeypatch.setattr('app.worker.READ_SAVE_SECONDS',0.015)
+    monkeypatch.setattr('app.worker.STEP_DEADLINE_SECONDS',0.15)
+    class Store:
+        ready=True;restore_generation=0
+        async def flush(self):
+            if RPC_GUARD.get():await asyncio.Event().wait()
+    async def read(*args):
+        await RPC_GUARD.get()(1)
+        pytest.fail('No read before durable reservation')
+    worker.storage=Store();gateway.gather=read
+    for attempt in range(1,5):
+        await tick(db,worker)
+        row=db.job(jid)
+        assert row['status']==('waiting' if attempt<4 else 'paused')
+        assert row['retries']==attempt and row['query_count']==0
+        assert 'сохранени' in row['message'] and 'Telegram' not in row['message']
+    assert row['pause_reason']=='storage_error' and not row['report_failed']
+    db.recover()
+    db.resume_automatic()
+    assert db.job(jid)['status']=='paused'
+    assert db.claim() is None and not discovery_state(db)['hour_used']
+    assert 'code=READ_SAVE_TIMEOUT' in caplog.text and 'slot=1' in caplog.text
+    assert jid not in caplog.text and '@test_group' not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_all_pre_read_saves_share_one_allowance(monkeypatch):
+    from app.worker import _ReadClock
+    from types import SimpleNamespace
+    class Timer:
+        deadline=45
+        def when(self):return self.deadline
+        def reschedule(self,at):self.deadline=at
+        def expired(self):return False
+    class Clock:
+        current=0
+        def time(self):return self.current
+        async def flush(self):self.current+=24
+    timer=Timer();clock=Clock()
+    monkeypatch.setattr('app.worker.asyncio',SimpleNamespace(get_running_loop=lambda:clock))
+    step=_ReadClock(timer)
+    await step.flush(clock)
+    assert timer.when()==69 and step.remaining==21
+    clock.current+=10
+    with pytest.raises(TimeoutError):
+        await step.flush(clock)
+    assert step.save_expired
+
+
+@pytest.mark.asyncio
+async def test_external_cancel_during_read_save_never_sends_or_reschedules(setup):
+    _,db,gateway,worker,config=setup
+    account(db,config);source(db)
+    jid=db.create_job('masslook',{'phase':'gather'},'source')
+    started=asyncio.Event()
+    class Store:
+        ready=True;restore_generation=0
+        async def flush(self):
+            if RPC_GUARD.get():
+                started.set()
+                await asyncio.Event().wait()
+    async def read(*args):
+        await RPC_GUARD.get()(1)
+        pytest.fail('Read after cancellation')
+    worker.storage=Store();gateway.gather=read
+    task=asyncio.create_task(tick(db,worker))
+    await asyncio.wait_for(started.wait(),3)
+    db.update_job(jid,status='paused',pause_reason='manual')
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):await task
+    row=db.job(jid)
+    assert row['pause_reason']=='manual' and row['status']=='paused'
+    assert row['retries']==row['query_count']==0
+    assert not gateway.calls and not gateway.reactions
+
+
+@pytest.mark.asyncio
+async def test_public_chat_lookup_has_specific_safe_error_and_preserves_account_blocks(setup,caplog):
+    _,db,_,worker,config=setup
+    account(db,config);source(db)
+    class Client:
+        error=ValueError('private detail')
+        async def get_entity(self,ref):raise self.error
+    client=Client()
+    gateway=TelegramGateway(db,config.cipher())
+    async def connected():return client
+    gateway.client_for_account=connected
+    worker.gateway=gateway
+    jid=db.create_job('masslook',{'phase':'gather'},'source')
+    await tick(db,worker)
+    row=db.job(jid)
+    assert row['status']=='failed' and 'адрес' in row['message']
+    assert 'CHAT_LOOKUP_FAILED' in caplog.text and 'slot=1' in caplog.text
+    assert all(s not in caplog.text+row['message'] for s in ('private detail',jid,'@test_group'))
+    client.error=AccountAccessError('ACCOUNT_FROZEN','Тест')
+    for ref in ('@test_group','-1000000000001'):
+        with pytest.raises(AccountAccessError) as error:
+            await gateway.resolve(ref)
+        assert error.value is client.error
 
 
 @pytest.mark.asyncio

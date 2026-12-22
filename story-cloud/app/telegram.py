@@ -635,9 +635,13 @@ class TelegramGateway(AppealGateway):
         else:
             try:
                 entity = await client.get_entity(int(ref) if ref.startswith('-') else ref)
-            except (ValueError,errors.ChannelInvalidError,errors.PeerIdInvalidError):
-                if not ref.startswith('-'):
+            except (ValueError,errors.ChannelInvalidError,errors.PeerIdInvalidError) as exc:
+                # Account and validation errors can also subclass ValueError.
+                if isinstance(exc,ValueError) and type(exc) is not ValueError:
                     raise
+                if not ref.startswith('-'):
+                    raise AccountAccessError('CHAT_LOOKUP_FAILED',
+                        'Не удалось открыть чат по этому имени. Проверьте адрес и доступ выбранного аккаунта.') from None
                 # StringSession does not persist entity access hashes. Populate the
                 # normal dialog cache only from chats already visible to this account.
                 entity=None

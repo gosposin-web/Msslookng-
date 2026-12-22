@@ -29,6 +29,36 @@ SCAN_PAGE_SIZE = 100
 READ_QUANTUM_STEPS = 12
 READ_QUANTUM_SECONDS = 3
 STEP_DEADLINE_SECONDS = 45
+READ_SAVE_SECONDS = 45
+
+
+class _ReadClock:
+    """One bounded allowance for all pre-read checkpoints in this worker step."""
+    def __init__(self, timer):
+        self.timer = timer
+        self.remaining = READ_SAVE_SECONDS
+        self.save_expired = False
+
+    async def flush(self, storage):
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        deadline = self.timer.when()
+        if started >= deadline:
+            raise TimeoutError
+        # Charge only the actual wait to the checkpoint allowance. The active
+        # deadline still covers every RPC and all work between checkpoints.
+        self.timer.reschedule(started + self.remaining)
+        try:
+            await storage.flush()
+        finally:
+            elapsed = loop.time() - started
+            self.remaining -= elapsed
+            self.save_expired = self.timer.expired() or self.remaining <= 0
+            if not self.timer.expired():
+                self.timer.reschedule(deadline + elapsed)
+        if self.save_expired:
+            # A synchronous completion can beat delivery of the timeout.
+            raise TimeoutError
 
 
 def _failure_location(exc):
@@ -124,6 +154,7 @@ class Worker:
         job['_restore_generation']=getattr(self.storage,'restore_generation',0)
         measured_at=time.perf_counter()
         step_timer=None
+        read_clock=None
         try:
             if self.storage:
                 await self.storage.flush()
@@ -137,6 +168,8 @@ class Worker:
                 self.db.execute('UPDATE jobs SET metrics_started_at=?,metrics_base_checked=checked '
                                 'WHERE id=? AND metrics_started_at=0',(now(),job_id))
                 async with asyncio.timeout(STEP_DEADLINE_SECONDS) as step_timer:
+                    if self.storage and job['kind']=='masslook':
+                        read_clock=_ReadClock(step_timer)
                     action = {'scan':self.scan,'masslook':self.masslook,'view':self.view,
                               'people_import':self.import_people,'channel_posts':self.channel_posts}.get(job['kind'])
                     if not action:
@@ -146,6 +179,8 @@ class Worker:
                     for step in range(max(1,min(READ_QUANTUM_STEPS,read_steps))):
                         self.ensure_snapshot(job)
                         require_open(self.db)
+                        if read_clock and job['payload'].get('phase','gather') in ('gather','check') and not job['payload'].get('uncertain'):
+                            job['_read_clock']=read_clock
                         delay=await action(job)
                         if job['kind']!='masslook' or delay or time.monotonic()-started>=READ_QUANTUM_SECONDS:
                             break
@@ -190,25 +225,37 @@ class Worker:
             # Exact server-requested minimum. Resume cannot clear this deadline.
             self.wait_for_telegram(job_id,exc.seconds)
         except (TimeoutError,ConnectionError,OSError) as exc:
+            if self.storage and (not getattr(self.storage,'ready',True) or
+                    job['_restore_generation']!=getattr(self.storage,'restore_generation',0)):
+                return
             if job['kind']=='channel_posts' and self.db.job(job_id)['payload'].get('sending'):
                 if self.db.running(job_id):
                     self.db.update_job(job_id,status='paused',message='Пост мог быть отправлен. При продолжении пропустим его без повтора.')
                 return
-            retries = job['retries']+1
             if self.db.running(job_id):
+                retries = self.db.job(job_id)['retries']+1
                 status='waiting' if retries<=3 else 'failed'
                 expired=isinstance(exc,TimeoutError) and step_timer is not None and step_timer.expired()
                 code=('STEP_DEADLINE' if expired else 'IO_TIMEOUT' if isinstance(exc,TimeoutError)
                       else 'CONNECTION_FAILED' if isinstance(exc,ConnectionError) else 'IO_ERROR')
-                message=(f'Сервер не успел завершить шаг за {STEP_DEADLINE_SECONDS} секунд. '+
-                         ('Повторим автоматически.' if status=='waiting' else 'Попытки исчерпаны.')
-                         if expired else friendly_error(exc))
-                self.db.update_job(job_id,status=status,
-                                   retries=retries,next_run=now()+min(300,15*2**retries),
-                                   message=message)
+                reason=''
+                if isinstance(exc,TimeoutError) and read_clock and read_clock.save_expired:
+                    code='READ_SAVE_TIMEOUT'
+                    status='waiting' if retries<=3 else 'paused'
+                    reason='storage' if status=='waiting' else 'storage_error'
+                    message=(f'За {READ_SAVE_SECONDS} секунд сервер не дождался сохранения в облаке. '+
+                             ('Повторим автоматически.' if status=='waiting' else
+                              'Чат на паузе. Проверьте хранилище перед продолжением.'))
+                else:
+                    message=(f'Сервер не успел завершить шаг за {STEP_DEADLINE_SECONDS} секунд. '+
+                             ('Повторим автоматически.' if status=='waiting' else 'Попытки исчерпаны.')
+                             if expired else friendly_error(exc))
+                next_run=0 if status=='paused' else now()+min(300,15*2**retries)
+                self.db.update_job(job_id,status=status,pause_reason=reason,
+                                   retries=retries,next_run=next_run,message=message)
                 logging.getLogger('story_cloud.worker').warning(
-                    'job_interrupted code=%s status=%s attempt=%s location=%s',
-                    code,status,retries,_failure_location(exc))
+                    'job_interrupted code=%s status=%s attempt=%s location=%s slot=%s',
+                    code,status,retries,_failure_location(exc),getattr(self.db,'slot',1))
         except Exception as exc:
             error=account_error(exc)
             if error.retry_after:
@@ -227,8 +274,8 @@ class Worker:
                 message = str(error) if error.code=='CLIENT_INTERNAL_ERROR' else friendly_error(exc)
                 self.db.update_job(job_id,status='failed',message=message)
                 self.db.event(message,job_id,'error')
-                logging.getLogger('story_cloud.worker').warning('job_failed kind=%s exception=%s code=%s location=%s',
-                    job['kind'],type(exc).__name__,error.code,_failure_location(exc))
+                logging.getLogger('story_cloud.worker').warning('job_failed kind=%s exception=%s code=%s location=%s slot=%s',
+                    job['kind'],type(exc).__name__,error.code,_failure_location(exc),getattr(self.db,'slot',1))
         finally:
             if not self.storage or (getattr(self.storage,'ready',True) and
                     job['_restore_generation']==getattr(self.storage,'restore_generation',0)):
@@ -245,7 +292,10 @@ class Worker:
             require_active(self.db);require_open(self.db)
             token=reserve_query(self.db,job['id'],cost)
             try:
-                if self.storage:await self.storage.flush()
+                if self.storage:
+                    clock=job.get('_read_clock')
+                    if clock:await clock.flush(self.storage)
+                    else:await self.storage.flush()
                 self.ensure_snapshot(job)
                 require_active(self.db);require_open(self.db)
                 if not self.db.running(job['id']):raise DiscoveryStopped()
@@ -406,7 +456,7 @@ class Worker:
             with self.db.connect() as c:
                 c.execute('UPDATE people SET stories=?,checked_at=? WHERE user_id=?',(json.dumps(stories),now(),pending['user_id']))
                 c.execute('UPDATE job_people SET checked=1 WHERE job_id=? AND user_id=?',(job['id'],pending['user_id']))
-                c.execute('UPDATE jobs SET payload=?,checked=checked+1,found=found+?,message=?,updated_at=? WHERE id=?',
+                c.execute('UPDATE jobs SET payload=?,checked=checked+1,found=found+?,message=?,retries=0,updated_at=? WHERE id=?',
                     (json.dumps(p),int(bool(stories)),'Истории найдены. Сразу переходим к просмотру.' if stories else 'Ищем доступные истории.',now(),job['id']))
             if not stories:self.db.cleanup_masslook(job['id'],[pending['user_id']])
             if stories:
@@ -472,7 +522,7 @@ class Worker:
                 c.execute('UPDATE sources SET title=? WHERE id=?',(page.title,source['id']))
             elif p.get('source'):
                 p['source']['title']=page.title
-            c.execute('UPDATE jobs SET payload=?,collected=collected+?,checked=checked+?,message=?,updated_at=? WHERE id=?',
+            c.execute('UPDATE jobs SET payload=?,collected=collected+?,checked=checked+?,message=?,retries=0,updated_at=? WHERE id=?',
                 (json.dumps(p),added,negative,'Быстрая проверка наличия историй. Найденных авторов смотрим по одному.',now(),job['id']))
         return 0
 
