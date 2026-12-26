@@ -213,3 +213,34 @@ body{background:#f3f5f9;color:var(--ink)}
  .work-track.unknown::after{left:32%}
  .work-track.stepped::after{opacity:.5}
 }
+
+/* Account safety */
+.guard-bar,.guard-note{background:#f1f8f6;border:1px solid #c5e1d6;border-radius:14px;color:#194c40;padding:14px 16px}
+.guard-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}
+.guard-bar.alert,.guard-note.alert{background:#fff6eb;color:#7c3a12;border-color:#f0d3b3}
+.guard-lead{display:grid;gap:3px;font-size:.875rem;line-height:1.45}
+.guard-lead strong,.guard-report strong{font-size:1rem;font-weight:760}
+.guard-actions{display:flex;gap:8px;flex-shrink:0}
+.guard-actions .btn,.guard-report .btn{min-height:44px;font-size:.9375rem}
+.guard-actions .btn{padding:9px 13px}
+.btn.guard-stop,.btn.guard-stop:hover{background:#b62c36;border:1px solid #a71e28;color:#fff}
+.guard-report{display:grid;min-width:0;gap:12px;font-size:1rem;color:#1b2c43;line-height:1.45}
+.guard-report p,.guard-report h3{margin:0}
+.guard-report p{font-size:.9375rem;line-height:1.5}
+.guard-report h3{font-size:1.0625rem;margin-top:4px}
+.guard-report summary{color:#214f96;padding:10px 0;font-weight:700;cursor:pointer}
+.guard-row{display:flex;align-items:center;justify-content:space-between;gap:8px;border-bottom:1px solid #e0e6ef;padding:4px 0 12px}
+.guard-row div,.guard-log li{display:grid;min-width:0;gap:3px;overflow-wrap:anywhere}
+.guard-row small,.guard-log time,.guard-log span{font-size:.875rem;color:#53647b}
+.guard-row.flagged strong,.guard-lead b,.guard-row b{color:#962c22}
+.guard-row b{font-size:.875rem}
+.guard-row .btn{width:auto;flex:none;padding:8px 11px}
+.guard-review{display:grid;gap:12px;border-top:1px solid #dfe6ee;padding-top:14px}
+.guard-log{list-style:none;margin:6px 0 0;padding:0}
+.guard-log li{border-bottom:1px solid #dfe6ee;padding:10px 0}
+@media(max-width:760px){
+ .guard-bar{align-items:stretch;flex-direction:column;gap:10px;padding:12px 14px;margin-bottom:14px}
+ .guard-actions .btn{flex:1 1 auto;padding:8px;line-height:1.25;font-size:.875rem}
+ .guard-lead{gap:2px}
+ .guard-report details{min-width:0}
+}

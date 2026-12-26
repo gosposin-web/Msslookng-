@@ -5,6 +5,7 @@ from .db import now
 from .account_access import AccountAccessError, account_error, frozen_error
 from .snapshot import SnapshotError
 from .reaction_limits import record_flood_wait
+from . import fleet_safety
 
 BLOCK_CODES = {'ACCOUNT_FROZEN','ACCOUNT_BANNED','ACCOUNT_DELETED','SESSION_REVOKED',
                'SESSION_EXPIRED','SESSION_INVALID','SESSION_DUPLICATED','SPAM_RESTRICTED',
@@ -35,6 +36,8 @@ def ensure_row(db):
 
 
 def require_active(db):
+    if fleet_safety.held(db):
+        raise AccountAccessError('FLEET_HELD',fleet_safety.MESSAGE)
     row=state(db)
     if row['status']!='active':
         error=AccountAccessError(row['code'] or 'ACCOUNT_REVIEW_REQUIRED',
@@ -44,23 +47,33 @@ def require_active(db):
         raise error
 
 
-def protect(db, error):
+def protect(db, error, *, operation=''):
     if error.code not in BLOCK_CODES:return False
     if getattr(error,'cached_restriction',False):return True
     uid=ensure_row(db)
     status='frozen' if error.code=='ACCOUNT_FROZEN' else 'restricted'
     message=str(error)+' Все задания этого аккаунта остановлены.'
     with db.connect() as c:
+        c.execute('BEGIN IMMEDIATE')
+        before=c.execute('SELECT * FROM account_safety WHERE account_id=?',(uid,)).fetchone()
+        if before['status']!=status or before['code']!=error.code:
+            fleet_safety.restriction(c,error.code,operation,now())
+        # A repeated generic RPC rejection must not erase an appeal deadline.
+        previous=before['code']==error.code
+        deadline=error.freeze_until or (before['delete_at'] if previous else 0)
+        link=error.appeal_url or (before['appeal_url'] if previous else '')
+        if hasattr(c,'slot') and previous and (deadline!=before['delete_at'] or link!=before['appeal_url']):
+            c.execute('UPDATE fleet_guard SET revision=revision+1 WHERE id=1')
         c.execute('''UPDATE account_safety SET status=?,code=?,message=?,appeal_url=?,delete_at=?,
             reactions_enabled=0,revision=revision+1 WHERE account_id=?''',
-            (status,error.code,message,error.appeal_url,error.freeze_until,uid))
+            (status,error.code,message,link,deadline,uid))
         c.execute("UPDATE jobs SET status='paused',pause_reason='account',message=?,updated_at=? WHERE status IN ('queued','running','waiting')",(message,now()))
     return True
 
 
 def effect_failed(db, exc, *, kind='view'):
     error=account_error(exc)
-    if protect(db,error):return
+    if error.code=='FLEET_HELD' or protect(db,error):return
     if state(db)['status']!='active':return
     uid=ensure_row(db)
     column='reaction_failures' if kind=='reaction' else 'view_failures'
@@ -116,7 +129,7 @@ async def check_recovery(db, gateway, storage=None, *, automatic=False):
             # A newer restriction/watch change wins over this late response.
             if state(db)['revision']!=revision:return public_state(db)
             if error.code in BLOCK_CODES:
-                protect(db,error)
+                protect(db,error,operation='check')
                 if error.code!='ACCOUNT_FROZEN':db.execute('UPDATE account_safety SET watch_until=0 WHERE account_id=?',(uid,))
             else:
                 db.execute('UPDATE account_safety SET message=? WHERE account_id=?',

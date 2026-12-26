@@ -103,10 +103,10 @@ function zavodTwoResponder(path,count,options){
  return normal(path);
 }
 
-test('ZAVOD 2.0 uses thirty slots and keeps the fifteen-slot backend fallback usable',async()=>{
+test('ZAVOD 2.1 uses thirty slots and keeps the fifteen-slot backend fallback usable',async()=>{
  const h=await harness(zavodTwoResponder);await h.clickAction('go-account');
  assert.match(h.elements['#app'].innerHTML,/2 из 30 подключено/);assert.match(h.elements['#app'].innerHTML,/<option value='30'/);
- assert.match(h.elements['#app'].innerHTML,/ZAVOD <span>2\.0<\/span>/);
+ assert.match(h.elements['#app'].innerHTML,/ZAVOD <span>2\.1<\/span>/);
  await h.changeField('account-picker','30');assert.equal(vm.runInContext('accountSlot',h.context),30);
  assert.match(h.elements['#app'].innerHTML,/Аккаунт 30 · Профиль/);
  assert(h.requests.some(r=>r.path==='/api/account/profile'&&r.options.headers['X-Story-Account']==='30'));
@@ -832,6 +832,18 @@ test('Proxy editing sends new credentials only and account assignment is scoped'
  await h.submitForm('proxy-assignment-form',{proxy_id:'proxy-one'});
  const assign=h.requests.find(r=>r.path==='/api/account/proxy');
  assert.equal(assign.options.headers['X-Story-Account'],'15');assert.deepEqual(JSON.parse(assign.options.body),{proxy_id:'proxy-one'});
+});
+
+test('Proxy form discards autofill on removal and ignores incomplete assignments',async()=>{
+ const h=await harness((p,_,o)=>p==='/api/proxies/existing'?json({proxy:{id:'existing'}}):scopedNormal(p,o));
+ await h.submitForm('proxy-form',{label:'Test',host:'synthetic.example',port:'3128',protocol:'http',clear_auth:'on',username:'autofill',password:'autofill'},{proxy:'existing'});
+ const data=JSON.parse(h.requests.find(r=>r.path==='/api/proxies/existing').options.body);
+ assert.equal(data.clear_auth,true);
+ assert.ok(!('username' in data)&&!('password' in data));
+ await h.submitForm('proxy-assignment-form',{});
+ assert.equal(h.requests.filter(r=>r.path==='/api/account/proxy').length,0);
+ await h.submitForm('proxy-assignment-form',{proxy_id:''});
+ assert.equal(JSON.parse(h.requests.find(r=>r.path==='/api/account/proxy').options.body).proxy_id,null);
 });
 
 test('A late proxy list cannot overwrite another account connection',async()=>{
@@ -1622,4 +1634,48 @@ test('A slow import reports its own account step, hides the bar on failure and n
  stop();assert.equal(await promise,'Проверка остановлена');
  assert(notice.removed);assert.equal(h.requests.filter(q=>q.path==='/api/account/tdata').length,1);
  assert.equal(vm.runInContext('accountWrites',h.context),0);
+});
+
+test('Fleet hold is explicit, persisted and lifting it never resumes tasks',async()=>{
+ let guard={held:false,revision:0,attention:0},writes=[];
+ const h=await harness((p,_,options)=>{
+  if(p==='/api/state')return json(optimizedState({safety_version:1,fleet_safety:guard}));
+  if(p==='/api/safety')return json({...guard,accounts:[{slot:1,status:'frozen',code:'ACCOUNT_FROZEN',delete_at:1798300800}],events:[{at:1798300000,slot:1,code:'ACCOUNT_FROZEN',operation:'view'}]});
+  if(p.startsWith('/api/safety/')){
+   writes.push([p,options.headers['X-CSRF-Token'],options.body]);
+   guard={held:p.endsWith('pause'),revision:guard.revision+1,reason:'manual',attention:1,delete_at:1798300800,deadline_slot:1};
+   return json(guard);
+  }
+  return normal(p);
+ });
+ assert.match(h.elements['#app'].innerHTML,/Пауза для всех/);
+ await h.clickAction('fleet-pause');
+ assert.match(h.elements['#app'].innerHTML,/Все задания на паузе/);
+ assert.match(h.elements['#app'].innerHTML,/риск удаления/);
+ await h.clickAction('fleet-report');
+ assert.match(h.elements['#dialog'].innerHTML,/Возможно удаление/);
+ assert.match(h.elements['#dialog'].innerHTML,/Заморозка/);
+ assert.match(h.elements['#dialog'].innerHTML,/просмотр/);
+ await h.clickAction('fleet-review',{revision:'1'});
+ assert.equal(writes.length,1);
+ await h.clickAction('fleet-confirm',{revision:'1'});
+ assert.deepEqual(writes.map(w=>w[0]),['/api/safety/pause','/api/safety/review']);
+ assert.ok(writes.every(w=>w[1]==='test-csrf'));
+ assert.deepEqual(JSON.parse(writes[1][2]),{revision:1,reviewed:true});
+ assert.ok(!h.requests.some(r=>r.path.includes('/control')||r.path.includes('/recovery/')));
+});
+
+test('Fleet report never runs Telegram checks on open or reports success after failed persistence',async()=>{
+ const h=await harness(p=>{
+  if(p==='/api/state')return json(optimizedState({safety_version:1,fleet_safety:{held:false,revision:0}}));
+  if(p==='/api/safety/pause')return json({detail:'Не удалось сохранить паузу.'},503);
+  if(p==='/api/safety')return json({held:false,revision:0,accounts:[{slot:1,status:'active'}],events:[]});
+  return normal(p);
+ });
+ await h.clickAction('fleet-report');
+ await h.clickAction('fleet-pause');
+ assert.doesNotMatch(h.elements['#app'].innerHTML,/Все задания на паузе/);
+ assert.ok(!h.requests.some(r=>r.path.includes('/recovery/')||r.path.includes('/profile')));
+ const legacy=await harness(normal);
+ assert.doesNotMatch(legacy.elements['#app'].innerHTML,/Пауза для всех/);
 });

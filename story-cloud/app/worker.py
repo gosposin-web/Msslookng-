@@ -16,6 +16,7 @@ from .policy import VIEW_LIMIT_24H, REACTION_LIMIT_24H, author_reaction
 from .account_safety import (state as safety_state, protect, BLOCK_CODES, require_active,
                              check_recovery, effect_failed, effect_succeeded)
 from .account_appeal import advance_appeal
+from . import fleet_safety
 from .reaction_limits import author_used, pacing_budget, wait_message, record_flood_wait, reserve_attempt
 from .work_schedule import WorkWindowClosed, require_open, defer_job
 from .discovery import (RPC_GUARD, DiscoveryLimited, DiscoveryStopped, reserve as reserve_query,
@@ -98,11 +99,20 @@ class Worker:
                 if needs_recovery or recovered_generation!=generation:
                     self.db.recover()
                     self.log_recovery_state()
+                    if self.storage and fleet_safety.held(self.db):
+                        await self.storage.flush()
+                        if self.storage.ready and generation==getattr(self.storage,'restore_generation',0):
+                            fleet_safety.log_verified(self.db)
                     recovered_generation=generation
                     needs_recovery=False
+                if fleet_safety.held(self.db):
+                    await asyncio.sleep(1)
+                    continue
                 await advance_appeal(self.db,self.gateway,self.storage)
                 if safety_state(self.db)['watch_until']>now():
                     await check_recovery(self.db,self.gateway,self.storage,automatic=True)
+                if fleet_safety.held(self.db):
+                    continue
                 self.db.resume_automatic()
                 job_id = self.db.claim()
                 if not job_id:
@@ -134,7 +144,7 @@ class Worker:
         attempts=budget['unconfirmed']
         head=self.db.one("SELECT status,next_run,pause_reason FROM jobs WHERE kind='masslook' AND status IN ('queued','running','waiting','paused') ORDER BY created_at,rowid LIMIT 1")
         reason=(head or {}).get('pause_reason','')
-        if reason not in ('','manual','storage','storage_error','account','daily_limit'):reason='other'
+        if reason not in ('','manual','storage','storage_error','account','daily_limit','fleet'):reason='other'
         logging.getLogger('uvicorn.error.story_cloud').info(
             'telegram_queue_recovered slot=%s acknowledged_today=%s attempts_today=%s queued=%s waiting=%s paused=%s next_wait_seconds=%s pause_reason=%s view_limit=%s used=%s remaining=%s',
             getattr(self.db,'slot',1),acknowledged,attempts,counts.get('queued',0),counts.get('waiting',0),counts.get('paused',0),
@@ -258,14 +268,16 @@ class Worker:
                     code,status,retries,_failure_location(exc),getattr(self.db,'slot',1))
         except Exception as exc:
             error=account_error(exc)
+            if error.code=='FLEET_HELD':
+                return
             if error.retry_after:
                 self.wait_for_telegram(job_id,error.retry_after)
                 return
             if error.code in BLOCK_CODES:
-                protect(self.db,error)
+                protect(self.db,error,operation=job['kind'])
                 self.db.event(str(error)+' Автоматические действия остановлены.',job_id,'error')
                 logging.getLogger('uvicorn.error.story_cloud').warning('account_actions_blocked slot=%s code=%s',getattr(self.db,'slot',1),error.code)
-                if error.code=='ACCOUNT_FROZEN' and not getattr(error,'cached_restriction',False) and not error.appeal_url and hasattr(self.gateway,'check_account_state'):
+                if error.code=='ACCOUNT_FROZEN' and not fleet_safety.held(self.db) and not getattr(error,'cached_restriction',False) and not error.appeal_url and hasattr(self.gateway,'check_account_state'):
                     await check_recovery(self.db,self.gateway,self.storage)
                 if self.storage:await self.storage.flush()
                 await self.gateway.close()

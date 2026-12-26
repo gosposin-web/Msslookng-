@@ -214,16 +214,23 @@ class TelegramGateway(AppealGateway):
                        and isinstance(request.id[0],types.InputUserSelf))
             recovery=getattr(self,'_checking_recovery',False)
             appeal=appeal_request_allowed(self,request)
+            if appeal and not recovery:
+                from . import fleet_safety
+                if fleet_safety.held(self.db):
+                    raise AccountAccessError('FLEET_HELD',fleet_safety.MESSAGE)
             if recovery:
                 if not (config or self_read):raise AccountAccessError('ACCOUNT_CHECK_FAILED','Проверка восстановления допускает только чтение своего статуса.')
             elif not (config or appeal):require_active(self.db)
             if not (recovery or config or self_read or appeal):
                 from .discovery import before_rpc
                 await before_rpc(request)
+                require_active(self.db)
             check_profile_guard()
             try:return await original(sender,request,*args,**kwargs)
             except Exception as exc:
-                if not recovery:protect(self.db,account_error(exc))
+                if not recovery:
+                    from .fleet_safety import rpc_operation
+                    protect(self.db,account_error(exc),operation=rpc_operation(request))
                 raise
         client._call=guarded
         client._story_safety_hook=True

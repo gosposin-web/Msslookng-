@@ -88,14 +88,24 @@ class ProxyStore:
         shared=body.get('allow_shared',bool(current and current['allow_shared']))
         if type(shared) is not bool:raise ProxyStoreError('Укажите режим совместного использования прокси.')
         if type(body.get('clear_auth',False)) is not bool:raise ProxyStoreError('Укажите, нужно ли удалить авторизацию прокси.')
-        auth=json.loads(self.cipher.decrypt(current['credential'])) if current else {'username':'','password':''}
-        if body.get('clear_auth'):auth={'username':'','password':''}
-        for key in ('username','password'):
-            value=body.get(key)
-            if value is not None:
-                if not isinstance(value,str) or len(value)>512 or any(ch in value for ch in '\r\n\x00'):
-                    raise ProxyStoreError('Логин и пароль прокси — до 512 символов без переноса строки.')
-                auth[key]=value
+        auth={'username':'','password':''}
+        # Clearing always wins, even if the browser autofilled both fields.
+        if not body.get('clear_auth'):
+            if current:
+                same_endpoint=(protocol,host,port)==(current['protocol'],current['host'],current['port'])
+                if same_endpoint:
+                    auth=json.loads(self.cipher.decrypt(current['credential']))
+                    if (auth['password'] and body.get('username') is not None
+                            and body['username']!=auth['username'] and body.get('password') is None):
+                        raise ProxyStoreError('При смене логина введите пароль заново или удалите сохранённые данные.')
+                elif current['has_auth'] and (not body.get('username') or body.get('password') is None):
+                    raise ProxyStoreError('Адрес, порт или тип прокси изменился. Введите логин и пароль заново или отметьте их удаление.')
+            for key in ('username','password'):
+                value=body.get(key)
+                if value is not None:
+                    if not isinstance(value,str) or len(value)>512 or any(ch in value for ch in '\r\n\x00'):
+                        raise ProxyStoreError('Логин и пароль прокси — до 512 символов без переноса строки.')
+                    auth[key]=value
         if auth['password'] and not auth['username']:raise ProxyStoreError('Укажите логин для пароля прокси.')
         pid=proxy_id or uuid.uuid4().hex
         with self.db.connect() as c:

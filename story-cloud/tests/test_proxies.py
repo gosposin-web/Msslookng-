@@ -40,16 +40,64 @@ def test_encrypted_credentials_and_explicit_assignments_before_import(setup):
     assert 'synthetic-' not in client.get('/api/proxies').text
 
 
-def test_edits_preserve_credentials_until_explicitly_cleared(setup):
+def test_label_edits_preserve_credentials_until_explicitly_cleared(setup):
     client,_,_,_,_=setup;login(client);row=add(client)
     store=client.app.state.hub.proxy_store;store.assign(1,row['id'])
     first=store.connection(1)
-    assert client.patch('/api/proxies/'+row['id'],json={'label':'Renamed','port':3128}).status_code==200
+    assert client.patch('/api/proxies/'+row['id'],json={'label':'Renamed'}).status_code==200
     second=store.connection(1)
     assert second['password']==first['password'] and second['signature']!=first['signature']
     assert client.patch('/api/proxies/'+row['id'],json={'clear_auth':True}).status_code==200
     assert store.connection(1)['username'] is None and store.connection(1)['password'] is None
     assert not store.selected(1)['has_auth']
+
+
+def test_endpoint_edit_cannot_reuse_stored_credentials(setup):
+    client,_,_,_,_=setup;login(client)
+    store=client.app.state.hub.proxy_store
+    row=add(client,host='first.example')
+    store.assign(30,row['id'])
+    old=store.connection(30)
+    url='/api/proxies/'+row['id']
+    for patch in ({'host':'new.example'}, {'protocol':'http'}, {'port':3128},
+                  {'host':'new.example','username':'replacement'},
+                  {'host':'new.example','password':'replacement'},
+                  {'username':'replacement'}):
+        response=client.patch(url,json=patch)
+        assert response.status_code==400
+        assert 'synthetic-' not in response.text and 'replacement' not in response.text
+        assert store.connection(30)==old
+    fresh={'host':'new.example','port':3128,'username':'new-user','password':'new-password'}
+    response=client.patch(url,json=fresh)
+    assert response.status_code==200 and 'new-password' not in response.text
+    assert store.connection(30)['password']=='new-password'
+    assert store.connection(30)['addr']=='new.example'
+    assert store.selected(1) is None
+
+
+def test_explicit_auth_clear_wins_over_autofill(setup):
+    client,_,_,_,_=setup;login(client)
+    row=add(client)
+    store=client.app.state.hub.proxy_store
+    store.assign(30,row['id'])
+    response=client.patch('/api/proxies/'+row['id'],json={
+        'host':'new.example','clear_auth':True,'username':'autofill','password':'autofill'})
+    assert response.status_code==200 and 'autofill' not in response.text
+    assert not store.selected(30)['has_auth']
+    assert store.connection(30)['username'] is store.connection(30)['password'] is None
+
+
+def test_omitted_id_never_silently_removes_an_assignment(setup):
+    client,_,_,_,_=setup;login(client)
+    client.headers['X-Story-Account']='30'
+    row=add(client)
+    store=client.app.state.hub.proxy_store
+    store.assign(30,row['id'])
+    for payload in ({}, {'id':None}, {'proxy_id':''}):
+        assert client.post('/api/account/proxy',json=payload).status_code==400
+        assert store.selected(30)['id']==row['id']
+    assert client.post('/api/account/proxy',json={'proxy_id':None}).status_code==200
+    assert store.selected(30) is None
 
 
 def test_registry_has_pagination_without_a_total_proxy_cap(setup):

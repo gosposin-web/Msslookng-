@@ -26,6 +26,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from .archive import ArchiveError, MAX_UPLOAD, extract_tdata
 from .config import Config
 from .db import DB, now
+from . import fleet_safety
 from .accounts import AccountHub, MAX_ACCOUNTS
 from .dialogs import DialogReader
 from .progress import Operations, mark_stage
@@ -142,6 +143,11 @@ class ControlInput(BaseModel):
     action: str
 
 
+class ReviewedInput(BaseModel):
+    revision: int = Field(strict=True, ge=1)
+    reviewed: bool = Field(strict=True)
+
+
 class SwitchInput(BaseModel):
     enabled: bool
 
@@ -179,7 +185,8 @@ class BulkTaskInput(BaseModel):
 
 
 class ProxyAssignmentInput(BaseModel):
-    proxy_id: str | None = Field(default=None,max_length=80)
+    # Only an explicit null removes an assignment.
+    proxy_id: str | None = Field(min_length=1,max_length=80)
 
 
 class NameInput(BaseModel):
@@ -265,7 +272,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                     await storage_task
                 await storage.close()
 
-    app=FastAPI(title='ZAVOD 2.0',lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
+    app=FastAPI(title='ZAVOD 2.1',lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
     app.state.hub=hub
     app.state.db=hub.databases[1]
     app.state.gateway=hub.gateways[1]
@@ -290,6 +297,8 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 login=authenticated(request)
             except HTTPException as exc:
                 return JSONResponse({'detail':exc.detail},status_code=exc.status_code)
+        if login and request.method=='POST' and fleet_safety.blocked_path(request.url.path) and fleet_safety.held(db):
+            return JSONResponse({'detail':fleet_safety.MESSAGE,'code':'FLEET_HELD'},status_code=409)
         with operations.track(request,db.slot,login):
             response=await call_next(request)
             if storage and request.url.path.startswith('/api/') and request.method not in ('GET','HEAD','OPTIONS') and response.status_code<400:
@@ -401,6 +410,25 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
         response.delete_cookie(COOKIE,path='/',secure=config.cookie_secure,httponly=True,samesite='strict')
         return {'ok':True}
 
+    @app.get('/api/safety')
+    def safety_report(login=Depends(authenticated)):
+        return fleet_safety.report(hub.databases[1])
+
+    @app.post('/api/safety/pause')
+    async def pause_all(login=Depends(authenticated)):
+        return fleet_safety.change(hub.databases[1])
+
+    @app.post('/api/safety/review')
+    async def review_all(body: ReviewedInput,login=Depends(authenticated)):
+        if not body.reviewed:
+            raise HTTPException(400,'Подтвердите проверку аккаунтов.')
+        if any(g.lock.locked() for g in hub.gateways.values()) or hub.import_lock.locked():
+            raise HTTPException(409,'Дождитесь завершения уже отправленного запроса.')
+        try:
+            return fleet_safety.change(hub.databases[1],review=body.revision)
+        except ValueError as exc:
+            raise HTTPException(409,str(exc)) from None
+
     @app.get('/api/accounts')
     def accounts(login=Depends(authenticated)):
         return {'accounts':hub.public_accounts(),'active_account':db.slot,'max_accounts':MAX_ACCOUNTS}
@@ -457,7 +485,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 'proxy':hub.proxy_store.selected(db.slot),
                 'channels':db.all('SELECT id,title,username,created_at FROM channels ORDER BY created_at DESC LIMIT 100'),
                 'sources':sources,'jobs':jobs,'events':db.all('SELECT * FROM events ORDER BY id DESC LIMIT 50'),
-                'job_counts':job_counts,'job_total':sum(job_counts.values()),'source_imports':imports,'queue_pause':queue_pause,
+                'fleet_safety':fleet_safety.status(db),'job_counts':job_counts,'job_total':sum(job_counts.values()),'source_imports':imports,'queue_pause':queue_pause,
                 'masslook_tasks':list_tasks(db),
                 'max_file_chats':MAX_FILE_CHATS,'task_delete_version':1,
                 'discovery_version':1,'discovery':discovery_state(db),
@@ -722,6 +750,8 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
 
     @app.post('/api/account/safety/reactions')
     async def safety_reactions(body: SwitchInput,login=Depends(authenticated)):
+        if body.enabled and fleet_safety.held(db):
+            raise HTTPException(409,fleet_safety.MESSAGE)
         try:
             result=set_reactions(db,body.enabled)
             if storage:await storage.flush()

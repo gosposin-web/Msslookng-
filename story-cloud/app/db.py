@@ -258,6 +258,8 @@ class DB:
         from .work_schedule import state as work_state
         with self.connect() as c:
             c.execute('BEGIN IMMEDIATE')
+            if hasattr(c,'slot') and c.execute('SELECT held FROM fleet_guard WHERE id=1').fetchone()[0]:
+                return None
             if c.execute("SELECT 1 FROM account_safety s JOIN account a ON a.user_id=s.account_id WHERE s.status<>'active'").fetchone():return None
             wait = c.execute("SELECT value FROM runtime WHERE key='telegram_wait_until'").fetchone()
             if wait and wait['value']>now():

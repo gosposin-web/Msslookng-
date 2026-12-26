@@ -148,6 +148,8 @@ class AccountDB(DB):
             # Also runs after restoring an older single-account checkpoint.
             for slot in range(2, MAX_ACCOUNTS + 1):
                 AccountDB(self.path, slot)
+            from .fleet_safety import install
+            install(self)
 
     def all(self, sql, params=()):
         if self._reader is not None and sql.lstrip()[:6].upper() == 'SELECT':
