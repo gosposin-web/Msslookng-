@@ -1636,6 +1636,78 @@ test('A slow import reports its own account step, hides the bar on failure and n
  assert.equal(vm.runInContext('accountWrites',h.context),0);
 });
 
+test('Sticky switch pauses and continues the entire scheduler with one request per press',async()=>{
+ let guard={held:false,jobs_paused:false,revision:0,attention:0};
+ const writes=[];
+ const h=await harness((p,_,o)=>{
+  if(p==='/api/state')return json(optimizedState({fleet_safety:guard}));
+  if(p==='/api/safety/jobs'){
+   const body=JSON.parse(o.body);
+   assert.equal(o.headers['X-CSRF-Token'],'test-csrf');
+   assert.equal(o.method,'POST');
+   writes.push(body);
+   guard={...guard,jobs_paused:body.paused,revision:guard.revision+1};
+   return json(guard);
+  }
+  return normal(p);
+ });
+ const html=()=>h.elements['#app'].innerHTML;
+ assert.match(html(),/mobile-brand.*ZAVOD.*job-switch-host.*job-switch pause/);
+ assert.doesNotMatch(html(),/data-action=['"]fleet-pause/);
+ await h.clickAction('fleet-jobs',{revision:'0',pause:'1'});
+ assert.match(html(),/job-switch resume/);
+ assert.match(html(),/Задания на паузе во всех аккаунтах/);
+ assert.match(html(),/Общая пауза/);
+ assert.match(html(),/Завершено/);
+ assert.equal(vm.runInContext("dashboardQueue({running:1,queued:2,waiting:3,paused:4}).includes('<b>10</b> на паузе')",h.context),true);
+ assert.equal(vm.runInContext("verifyServerState({...state,fleet_safety:{revision:0,jobs_paused:false}}).fleet_safety.jobs_paused",h.context),true);
+ await h.clickAction('fleet-jobs',{revision:'0',pause:'1'});
+ await h.clickAction('fleet-jobs',{revision:'1',pause:'0'});
+ assert.match(html(),/job-switch pause/);
+ assert.doesNotMatch(html(),/Задания на паузе во всех аккаунтах/);
+ assert.deepEqual(writes,[{paused:true,revision:0},{paused:false,revision:1}]);
+ assert.ok(!h.requests.some(r=>r.path.includes('/control')||r.path.includes('/recovery/')||r.path.includes('/review')));
+});
+
+test('Switch resists double clicks, refuses stale resumes and defers to the safety lock',async()=>{
+ let guard={held:false,jobs_paused:true,revision:9};
+ let release,writes=0;
+ const h=await harness(async p=>{
+  if(p==='/api/state')return json(optimizedState({fleet_safety:guard}));
+  if(p==='/api/safety/jobs'){
+   writes++;
+   await new Promise(resolve=>release=resolve);
+   guard={...guard,held:true,reason:'automatic',revision:10};
+   return json({detail:'Сработала защита.'},409);
+  }
+  return normal(p);
+ });
+ const press=()=>h.clickAction('fleet-jobs',{revision:'9',pause:'0'});
+ const first=press();
+ await h.settle();
+ assert.match(vm.runInContext('jobSwitch()',h.context),/aria-busy="true" disabled/);
+ await press();
+ release();await first;
+ assert.equal(writes,1);
+ assert.match(h.elements['#app'].innerHTML,/job-switch held/);
+ assert.doesNotMatch(h.elements['#app'].innerHTML,/data-action="fleet-jobs"/);
+ await press();
+ assert.equal(writes,1);
+ assert.match(h.elements['#toast'].textContent,/Сработала защита/);
+});
+
+test('Unconfirmed switch request does not retry, resume tasks or claim success',async()=>{
+ const h=await harness(p=>{
+  if(p==='/api/state')return json(optimizedState({fleet_safety:{held:false,jobs_paused:true,revision:3}}));
+  if(p==='/api/safety/jobs')return json({detail:'Хранилище недоступно.'},503);
+  return normal(p);
+ });
+ await h.clickAction('fleet-jobs',{revision:'3',pause:'0'});
+ assert.match(h.elements['#toast'].textContent,/Хранилище недоступно/);
+ assert.match(h.elements['#app'].innerHTML,/job-switch resume/);
+ assert.equal(h.requests.filter(q=>q.options.method==='POST').length,1);
+});
+
 test('Fleet hold is explicit, persisted and lifting it never resumes tasks',async()=>{
  let guard={held:false,revision:0,attention:0},writes=[];
  const h=await harness((p,_,options)=>{

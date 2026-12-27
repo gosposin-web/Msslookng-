@@ -19,7 +19,7 @@ from .account_appeal import advance_appeal
 from . import fleet_safety
 from .reaction_limits import (author_used, pacing_budget, wait_message, record_flood_wait,
                               require_no_flood_wait, reserve_attempt)
-from .work_schedule import WorkWindowClosed, require_open, defer_job
+from .work_schedule import IN_JOB, JobsPaused, WorkWindowClosed, require_open, defer_job
 from .discovery import (RPC_GUARD, DiscoveryLimited, DiscoveryStopped, reserve as reserve_query,
                         release as release_query, cache_get, cache_put,cache_get_many,cache_negatives)
 from .task_reports import bump as reaction_decision, finish_reaction
@@ -106,13 +106,13 @@ class Worker:
                             fleet_safety.log_verified(self.db)
                     recovered_generation=generation
                     needs_recovery=False
-                if fleet_safety.held(self.db):
+                if fleet_safety.workers_stopped(self.db):
                     await asyncio.sleep(1)
                     continue
                 await advance_appeal(self.db,self.gateway,self.storage)
-                if safety_state(self.db)['watch_until']>now():
+                if not fleet_safety.workers_stopped(self.db) and safety_state(self.db)['watch_until']>now():
                     await check_recovery(self.db,self.gateway,self.storage,automatic=True)
-                if fleet_safety.held(self.db):
+                if fleet_safety.workers_stopped(self.db):
                     continue
                 self.db.resume_automatic()
                 job_id = self.db.claim()
@@ -195,7 +195,11 @@ class Worker:
                         require_open(self.db)
                         if read_clock and job['payload'].get('phase','gather') in ('gather','check') and not job['payload'].get('uncertain'):
                             job['_read_clock']=read_clock
-                        delay=await action(job)
+                        scope = IN_JOB.set(True)
+                        try:
+                            delay=await action(job)
+                        finally:
+                            IN_JOB.reset(scope)
                         if job['kind']!='masslook' or delay or time.monotonic()-started>=READ_QUANTUM_SECONDS:
                             break
                         current=self.db.job(job_id)
@@ -215,6 +219,12 @@ class Worker:
                 self.db.update_job(job_id,status='waiting' if exc.deadline else 'paused',
                                    pause_reason='discovery_budget' if exc.deadline else 'discovery_settings',
                                    next_run=exc.deadline,message=str(exc))
+            if self.storage:await self.storage.flush()
+        except JobsPaused:
+            self.ensure_snapshot(job)
+            # Only a still-running step may go back in the queue. An owner
+            # pause, cancellation or safety stop arriving in flight wins.
+            self.db.requeue(job_id)
             if self.storage:await self.storage.flush()
         except WorkWindowClosed:
             self.ensure_snapshot(job)

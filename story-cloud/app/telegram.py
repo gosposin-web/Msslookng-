@@ -210,6 +210,7 @@ class TelegramGateway(AppealGateway):
         from .account_safety import protect, require_active
         from .account_access import account_error
         from .reaction_limits import record_flood_wait, require_no_flood_wait
+        from .work_schedule import IN_JOB, require_jobs_enabled
         async def guarded(sender,request,*args,**kwargs):
             check_profile_guard()
             require_no_flood_wait(self.db)
@@ -231,6 +232,8 @@ class TelegramGateway(AppealGateway):
                 require_active(self.db)
                 require_no_flood_wait(self.db)
             check_profile_guard()
+            if IN_JOB.get():
+                require_jobs_enabled(self.db)
             try:return await original(sender,request,*args,**kwargs)
             except Exception as exc:
                 from .fleet_safety import rpc_operation

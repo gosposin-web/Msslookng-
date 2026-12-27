@@ -11,6 +11,173 @@ from test_accounts import add_account
 from test_app import setup, login
 
 
+SWITCH = '/api/safety/jobs'
+
+
+def test_one_switch_controls_all_slots_without_editing_individual_jobs(setup):
+    client, root, *_ = setup
+    slots = client.app.state.hub.databases
+    ids = {}
+    for slot, db in slots.items():
+        add_account(db, 90000 + slot)
+        ids[slot] = db.create_job('scan', {'cursor': slot})
+    last = slots[30]
+    account_safety.set_reactions(last, False)
+    manual = last.create_job('view', {'uncertain': {'story_ids': [1]}})
+    last.update_job(manual, status='paused', pause_reason='manual')
+    deadline = now() + 300
+    slots[2].update_job(ids[2], status='waiting', pause_reason='daily_limit', next_run=deadline)
+    slots[3].execute("INSERT INTO runtime VALUES('telegram_wait_until',?)", (deadline,))
+    slots[4].update_job(ids[4], status='cancelled')
+    slots[5].update_job(ids[5], status='paused', pause_reason='storage_error')
+    before = {slot: db.job(ids[slot]) for slot, db in slots.items()}
+    pause = {'paused': True, 'revision': 0}
+    assert client.post(SWITCH, json=pause).status_code == 401
+    login(client)
+    client.headers['X-Story-Account'] = '30'
+    assert client.post(SWITCH, json=pause, headers={'X-CSRF-Token':'bad'}).status_code == 403
+    for body in ({'paused':True}, dict(pause, paused='false'), dict(pause, revision=False), dict(pause, slot=2)):
+        assert client.post(SWITCH, json=body).status_code == 422
+    paused = client.post(SWITCH, json=pause).json()
+    assert paused['jobs_paused'] and not paused['held'] and paused['revision'] == 1
+    assert client.post(SWITCH, json=pause).json() == paused
+    assert all(db.claim() is None for db in slots.values())
+    assert client.get('/api/state').json()['fleet_safety'] == paused
+    assert client.get('/api/safety').json()['jobs_paused']
+    assert not account_safety.state(last)['reactions_enabled']
+    assert account_safety.state(root)['reactions_enabled']
+    assert client.post('/api/jobs/'+ids[30]+'/control', json={'action':'pause'}).is_success
+    client.headers['X-Story-Account'] = '1'
+    resume = {'paused': False, 'revision': 1}
+    assert client.post(SWITCH, json=dict(resume, revision=0)).status_code == 409
+    done = client.post(SWITCH, json=resume).json()
+    assert not done['jobs_paused'] and done['revision'] == 2
+    assert client.post(SWITCH, json=resume).json() == done
+    for slot, db in slots.items():
+        if slot != 30:
+            assert db.job(ids[slot]) == before[slot]
+        assert db.claim() == (None if slot in (2,3,4,5,30) else ids[slot])
+    assert last.job(manual)['payload']['uncertain'] and last.job(manual)['status'] == 'paused'
+    assert last.job(ids[30])['pause_reason'] == 'manual'
+    assert not account_safety.state(last)['reactions_enabled']
+    assert [r['code'] for r in fleet_safety.report(root)['events']] == ['jobs_resumed','jobs_paused']
+
+
+def test_switch_cannot_clear_a_safety_hold_or_replay_an_old_resume(setup):
+    client, db, *_ = setup
+    slots = client.app.state.hub.databases
+    for n in (1, 2, 3):
+        add_account(slots[n], 90000+n)
+    job = db.create_job('scan', {})
+    login(client)
+    def switch(paused, revision):
+        return client.post(SWITCH, json={'paused':paused, 'revision':revision})
+    assert switch(True,0).is_success
+    assert switch(False,1).is_success
+    assert switch(True,2).is_success
+    assert switch(False,1).status_code == 409
+    assert db.claim() is None
+    for slot in (2,3):
+        account_safety.protect(slots[slot], AccountAccessError('SPAM_RESTRICTED','PEER_FLOOD'))
+    g = fleet_safety.status(db)
+    assert g['held'] and g['jobs_paused']
+    assert switch(False,g['revision']).status_code == 409
+    assert fleet_safety.status(db) == g
+    reviewed = fleet_safety.change(db, review=g['revision'])
+    assert reviewed['jobs_paused'] and not reviewed['held']
+    assert switch(False,reviewed['revision']).is_success
+    assert db.job(job)['pause_reason'] == 'fleet'
+    assert db.claim() is None and account_safety.public_state(slots[2])['blocked']
+
+
+@pytest.mark.asyncio
+async def test_switch_during_claim_and_during_rpc_prevents_followup(setup):
+    from app.telegram import TelegramGateway
+    from app.work_schedule import IN_JOB
+    from telethon import functions
+    _,db,gw,worker,config = setup
+    add_account(db,90001)
+    job = db.create_job('scan', {'cursor': 1})
+    assert db.claim() == job
+    state = fleet_safety.set_jobs_paused(db, paused=True, revision=0)
+    await worker.process(job)
+    assert db.job(job)['status']=='queued' and db.claim() is None
+    assert not gw.calls
+    fleet_safety.set_jobs_paused(db, paused=False, revision=state['revision'])
+
+    class Client:
+        sent = 0
+        async def _call(self, sender, request):
+            self.sent += 1
+            fleet_safety.set_jobs_paused(db,paused=True,revision=2)
+    client = Client()
+    TelegramGateway(db,config.cipher()).install_safety_hook(client)
+    async def step(job):
+        for _ in range(2):
+            await client._call(None,functions.help.GetAppConfigRequest(hash=0))
+    worker.scan = step
+    assert db.claim() == job
+    await worker.process(job)
+    assert not IN_JOB.get() and client.sent == 1
+    assert db.job(job)['status'] == 'queued' and db.claim() is None
+    assert db.job(job)['payload'] == {'cursor':1}
+
+
+@pytest.mark.asyncio
+async def test_pause_between_intent_and_send_preserves_position_without_counting_a_view(setup):
+    from test_app import account
+    from test_zavod_features import target
+    _,db,gw,worker,config = setup
+    account(db,config)
+    target(db,gw)
+    job = db.create_job('view', {'user_ids':['11111'],'position':0,'delay':5})
+
+    class Store:
+        ready = True
+        restore_generation = 1
+        async def flush(self):
+            if db.one('SELECT 1 FROM view_attempts'):
+                fleet_safety.set_jobs_paused(db,paused=True,revision=0)
+
+    worker.storage = Store()
+    await worker.process(db.claim())
+    row = db.job(job)
+    assert row['status']=='queued' and db.claim() is None
+    assert row['payload']['position']==0 and 'uncertain' not in row['payload']
+    assert row['unconfirmed']==0 and db.view_budget()['used']==0 and not gw.calls
+
+
+@pytest.mark.asyncio
+async def test_switch_survives_old_schema_migration_and_encrypted_restore(tmp_path):
+    import httpx
+    from app.snapshot import SnapshotStore
+    from test_snapshot import Remote, config
+    remote = Remote()
+    old = config(tmp_path/'old')
+    root = AccountDB(old.data_dir/'state.sqlite3')
+    add_account(root, 90001)
+    job = root.create_job('scan', {})
+    root.execute('ALTER TABLE fleet_guard DROP COLUMN jobs_paused')
+    root = AccountDB(root.path)
+    assert not fleet_safety.workers_stopped(root)
+    store = SnapshotStore(root, old, transport=httpx.MockTransport(remote))
+    assert await store.acquire()
+    store.ready = True
+    fleet_safety.set_jobs_paused(root, paused=True, revision=0)
+    await store.flush()
+    await store.close()
+    new = config(tmp_path/'new')
+    reopened = AccountDB(new.data_dir/'state.sqlite3')
+    store = SnapshotStore(reopened, new, transport=httpx.MockTransport(remote))
+    assert await store.acquire()
+    await store.restore()
+    reopened.recover()
+    assert fleet_safety.status(reopened)['jobs_paused'] and reopened.claim() is None
+    fleet_safety.set_jobs_paused(reopened, paused=False, revision=1)
+    assert reopened.claim() == job
+    await store.close()
+
+
 def test_owner_stop_review_and_races_across_thirty_slots(setup):
     client, root, _, _, _ = setup
     hub = client.app.state.hub

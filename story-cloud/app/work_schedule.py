@@ -5,6 +5,7 @@ nonexistent wall-clock boundaries. The bounded cache contains no user identities
 """
 import json
 import re
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -102,7 +103,20 @@ class WorkWindowClosed(Exception):
     pass
 
 
+class JobsPaused(WorkWindowClosed):
+    """Reuse the pre-send cleanup for an interruption before a job RPC."""
+
+
+IN_JOB = ContextVar('in_scheduled_job', default=False)
+
+
+def require_jobs_enabled(db):
+    if getattr(db, 'slot', None) and db.one('SELECT jobs_paused FROM fleet_guard WHERE id=1')['jobs_paused']:
+        raise JobsPaused('Все задания на паузе.')
+
+
 def require_open(db):
+    require_jobs_enabled(db)
     if not state(db)['allowed']:
         raise WorkWindowClosed('Вне рабочего времени аккаунта. Продолжим в следующем интервале.')
 

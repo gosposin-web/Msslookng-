@@ -149,6 +149,12 @@ class ReviewedInput(BaseModel):
     reviewed: bool = Field(strict=True)
 
 
+class JobsPauseInput(BaseModel):
+    model_config = {'extra': 'forbid'}
+    paused: bool = Field(strict=True)
+    revision: int = Field(strict=True, ge=0)
+
+
 class SwitchInput(BaseModel):
     enabled: bool
 
@@ -417,6 +423,13 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
     @app.get('/api/safety')
     def safety_report(login=Depends(authenticated)):
         return fleet_safety.report(hub.databases[1])
+
+    @app.post('/api/safety/jobs')
+    async def set_all_jobs(body: JobsPauseInput,login=Depends(authenticated)):
+        try:
+            return fleet_safety.set_jobs_paused(hub.databases[1], paused=body.paused, revision=body.revision)
+        except ValueError as exc:
+            raise HTTPException(409,str(exc)) from None
 
     @app.post('/api/safety/pause')
     async def pause_all(login=Depends(authenticated)):

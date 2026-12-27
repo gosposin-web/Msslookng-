@@ -34,6 +34,10 @@ def install(db):
         c.execute('''CREATE TABLE IF NOT EXISTS fleet_guard (
             id INTEGER PRIMARY KEY CHECK(id=1), held INTEGER NOT NULL, reason TEXT NOT NULL,
             changed_at INTEGER NOT NULL, revision INTEGER NOT NULL)''')
+        # This switch gates the scheduler only. Never undo a safety hold, reset
+        # a deadline, or bulk-edit jobs to implement a reversible pause.
+        if not any(row[1] == 'jobs_paused' for row in c.execute('PRAGMA table_info(fleet_guard)')):
+            c.execute('ALTER TABLE fleet_guard ADD COLUMN jobs_paused INTEGER NOT NULL DEFAULT 0 CHECK(jobs_paused IN (0,1))')
         c.execute('''CREATE TABLE IF NOT EXISTS fleet_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, slot INTEGER NOT NULL,
             code TEXT NOT NULL, operation TEXT NOT NULL)''')
@@ -48,7 +52,7 @@ def install(db):
                          (SELECT held FROM fleet_guard WHERE id=1)=1
                     BEGIN UPDATE {table} SET status='paused',pause_reason='fleet',
                     message='Общая пауза. Проверьте аккаунты в разделе «Обзор».' WHERE id=NEW.id; END""")
-        if not c.execute('INSERT OR IGNORE INTO fleet_guard VALUES(1,0,?,0,0)', ('',)).rowcount:
+        if not c.execute('INSERT OR IGNORE INTO fleet_guard(id,held,reason,changed_at,revision) VALUES(1,0,?,0,0)', ('',)).rowcount:
             return
         # Never resume an existing installation's queues on upgrade. Empty
         # scratch databases are discarded by SQLite backup during restore.
@@ -118,6 +122,26 @@ def held(db):
     return bool(getattr(db, 'slot', None) and db.one('SELECT held FROM fleet_guard WHERE id=1')['held'])
 
 
+def workers_stopped(db):
+    return bool(getattr(db, 'slot', None) and
+                db.one('SELECT held OR jobs_paused AS stopped FROM fleet_guard WHERE id=1')['stopped'])
+
+
+def set_jobs_paused(db, *, paused, revision):
+    """Set a desired state, never toggle on retry or release a newer pause."""
+    with db.connect() as c:
+        c.execute('BEGIN IMMEDIATE')
+        row = c.execute('SELECT held,jobs_paused,revision FROM fleet_guard WHERE id=1').fetchone()
+        if row['held']:
+            raise ValueError('Сработала защита. Проверьте аккаунты в разделе «Обзор».')
+        if bool(row['jobs_paused']) != paused:
+            if revision != row['revision']:
+                raise ValueError('Состояние изменилось. Проверьте положение кнопки и повторите действие.')
+            c.execute('UPDATE fleet_guard SET jobs_paused=? WHERE id=1', (int(paused),))
+            _event(c, now(), 0, 'jobs_paused' if paused else 'jobs_resumed')
+    return status(db)
+
+
 def status(db):
     summary = report(db, history=False)
     rows = summary.pop('accounts')
@@ -151,8 +175,9 @@ def change(db, *, review=None):
 def report(db, *, history=True):
     with db.connect() as c:
         c.execute('BEGIN')
-        result = dict(c.execute('SELECT held,reason,changed_at,revision FROM fleet_guard WHERE id=1').fetchone())
+        result = dict(c.execute('SELECT held,reason,changed_at,revision,jobs_paused FROM fleet_guard WHERE id=1').fetchone())
         result['held'] = bool(result['held'])
+        result['jobs_paused'] = bool(result['jobs_paused'])
         result['accounts'] = []
         for slot in _slots():
             with _slot(c, slot):
