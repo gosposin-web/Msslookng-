@@ -96,14 +96,32 @@ async def inspect_account(client):
     return me
 
 
+def rate_limit_error(seconds):
+    seconds = max(1, int(seconds))
+    return AccountAccessError('RATE_LIMIT','Telegram попросил подождать перед следующим действием.',
+                              f'Повторите через {seconds} сек. Это ограничение Telegram.', retry_after=seconds)
+
+
 def account_error(exc):
     if isinstance(exc, AccountAccessError):
         return exc
     name = type(exc).__name__
     if isinstance(exc,errors.RPCError):
+        # A newer server can send an RPC error the installed client has not
+        # mapped to a subclass yet. Only accept the exact Telegram wire code.
+        wire = getattr(exc, 'message', '')
+        if not isinstance(wire, str):
+            wire = ''
+        wait = re.fullmatch(r'FLOOD_(?:PREMIUM_)?WAIT_([0-9]{1,10})', wire)
+        if wait:
+            return rate_limit_error(int(wait[1]))
+        if wire in ('FLOOD_WAIT','FLOOD_PREMIUM_WAIT') and not getattr(exc,'seconds',0):
+            return AccountAccessError('ACCOUNT_CHECK_REQUIRED',
+                'Telegram запросил паузу без срока. Проверьте аккаунт вручную.')
         name={'FROZEN_METHOD_INVALID':'FrozenMethodInvalidError',
               'FROZEN_PARTICIPANT_MISSING':'FrozenParticipantMissingError',
-              'USER_RESTRICTED':'UserRestrictedError'}.get(getattr(exc,'message',''),name)
+              'PEER_FLOOD':'PeerFloodError',
+              'USER_RESTRICTED':'UserRestrictedError'}.get(wire,name)
     mapping = {
         'SessionRevokedError':('SESSION_REVOKED','Сессия аккаунта отозвана или завершена.','Войдите в Telegram Desktop заново и загрузите свежий архив tdata.'),
         'SessionExpiredError':('SESSION_EXPIRED','Срок действия сессии истёк.','Войдите в Telegram Desktop заново и создайте свежий архив tdata.'),
@@ -112,7 +130,7 @@ def account_error(exc):
         'AuthKeyDuplicatedError':('SESSION_DUPLICATED','Telegram аннулировал ключ, использованный одновременно из разных мест.','Завершите работу других программ с этим tdata, войдите заново в Desktop и создайте новый архив.'),
         'UserDeactivatedBanError':('ACCOUNT_BANNED','Аккаунт заблокирован Telegram.','Проверьте сообщение о блокировке при входе в официальный Telegram. Приложение не может снять ограничение.'),
         'PhoneNumberBannedError':('ACCOUNT_BANNED','Номер аккаунта заблокирован Telegram.','Проверьте статус номера в официальном приложении Telegram.'),
-        'PeerFloodError':('SPAM_RESTRICTED','Telegram ограничил действия аккаунта как подозрительные.','Автоматическая отправка остановлена. Проверьте ограничения в официальном Telegram и @SpamBot.'),
+        'PeerFloodError':('SPAM_RESTRICTED','Telegram ограничил действия аккаунта (PEER_FLOOD).','Автоматическая отправка остановлена. Проверьте ограничения в официальном Telegram и @SpamBot.'),
         'UserRestrictedError':('SPAM_RESTRICTED','Telegram ограничил действия этого аккаунта.','Проверьте ограничения в официальном Telegram.'),
         'UserDeactivatedError':('ACCOUNT_DELETED','Аккаунт удалён или деактивирован.','Этот архив не позволяет подключить действующий аккаунт. Проверьте вход в Telegram.'),
         'SessionPasswordNeededError':('TWO_FACTOR_REQUIRED','Для входа требуется пароль двухэтапной проверки.','Введите облачный пароль Telegram в разделе «Пароли, если они установлены». Это не код из SMS.'),
@@ -152,9 +170,7 @@ def account_error(exc):
         return AccountAccessError('TDATA_INVALID','В архиве не найдены пригодные данные авторизации.',
                                   'Создайте ZIP с файлами авторизации действующего Telegram Desktop.')
     if name in ('FloodWaitError','FloodPremiumWaitError'):
-        seconds = max(1, int(getattr(exc, 'seconds', 60)))
-        return AccountAccessError('RATE_LIMIT','Telegram попросил подождать перед следующим действием.',
-                                  f'Повторите через {seconds} сек. Это ограничение Telegram.', retry_after=seconds)
+        return rate_limit_error(getattr(exc, 'seconds', 60))
     if name in ('FreshTokenRequiredError','SessionTooFreshError','PasswordTooFreshError','FreshResetAuthorisationForbiddenError'):
         return AccountAccessError('SESSION_TOO_FRESH','Telegram пока запрещает это действие для новой сессии.',
                                   'Повторите позже. Срок ожидания определяется Telegram.')

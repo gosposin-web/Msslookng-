@@ -17,7 +17,8 @@ from .account_safety import (state as safety_state, protect, BLOCK_CODES, requir
                              check_recovery, effect_failed, effect_succeeded)
 from .account_appeal import advance_appeal
 from . import fleet_safety
-from .reaction_limits import author_used, pacing_budget, wait_message, record_flood_wait, reserve_attempt
+from .reaction_limits import (author_used, pacing_budget, wait_message, record_flood_wait,
+                              require_no_flood_wait, reserve_attempt)
 from .work_schedule import WorkWindowClosed, require_open, defer_job
 from .discovery import (RPC_GUARD, DiscoveryLimited, DiscoveryStopped, reserve as reserve_query,
                         release as release_query, cache_get, cache_put,cache_get_many,cache_negatives)
@@ -154,7 +155,8 @@ class Worker:
         seconds=max(1,int(seconds))
         deadline=record_flood_wait(self.db,seconds)
         if self.db.running(job_id):
-            self.db.update_job(job_id,status='waiting',next_run=deadline,message=f'Telegram попросил подождать {seconds} сек.')
+            self.db.update_job(job_id,status='waiting',pause_reason='flood_wait',next_run=deadline,
+                               message='FLOOD_WAIT · Telegram запросил паузу для всего аккаунта.')
             self.db.event(f'Ограничение Telegram: ожидание {seconds} сек.',job_id,'warning')
 
     async def process(self, job_id, *, read_steps=READ_QUANTUM_STEPS):
@@ -188,6 +190,8 @@ class Worker:
                     generation=job['_restore_generation']
                     for step in range(max(1,min(READ_QUANTUM_STEPS,read_steps))):
                         self.ensure_snapshot(job)
+                        # A profile request may have received a wait after claim().
+                        require_no_flood_wait(self.db)
                         require_open(self.db)
                         if read_clock and job['payload'].get('phase','gather') in ('gather','check') and not job['payload'].get('uncertain'):
                             job['_read_clock']=read_clock
@@ -234,6 +238,7 @@ class Worker:
         except (FloodWaitError,FloodPremiumWaitError) as exc:
             # Exact server-requested minimum. Resume cannot clear this deadline.
             self.wait_for_telegram(job_id,exc.seconds)
+            if self.storage:await self.storage.flush()
         except (TimeoutError,ConnectionError,OSError) as exc:
             if self.storage and (not getattr(self.storage,'ready',True) or
                     job['_restore_generation']!=getattr(self.storage,'restore_generation',0)):
@@ -272,6 +277,7 @@ class Worker:
                 return
             if error.retry_after:
                 self.wait_for_telegram(job_id,error.retry_after)
+                if self.storage:await self.storage.flush()
                 return
             if error.code in BLOCK_CODES:
                 protect(self.db,error,operation=job['kind'])

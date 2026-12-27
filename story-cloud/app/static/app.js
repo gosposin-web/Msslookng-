@@ -93,7 +93,7 @@ function jobProgress(label,done,total,status){
  return activityBar(label,done,total,percent+'%');
 }
 function quotaMeter(label,used,limit){
- return limit>0?progressTrack(label,Number(used)||0,limit,'quota-meter'+(used>=limit?' full':'')):'';
+ return limit>0?progressTrack(label,Number(used)||0,limit,'quota-meter'+(used>=limit?' full':used*5>=limit*4?' near':'')):'';
 }
 const stagedOperations={
  '/api/account/profile/generate':'Подготавливаем профиль',
@@ -207,26 +207,78 @@ let recoveryRequest=0;
 function safetyFeatures(){return state.safety_version===1;}
 function safetyBlocked(){return safetyFeatures()&&state.account_safety?.blocked;}
 function safeAppeal(raw){try{const u=new URL(raw);return u.protocol==='https:'&&['t.me','telegram.org','www.telegram.org'].includes(u.hostname)&&!u.username&&!u.password&&(!u.port||u.port==='443')?u.href:'https://t.me/SpamBot';}catch{return 'https://t.me/SpamBot';}}
+// Local limits describe usage only. They are never a Telegram risk score.
+function limitRows(row){
+ const v=row.view_budget,d=row.discovery,p=row.reaction_pacing,r=row.reaction_budget;
+ const budgets=[
+  ['Просмотры · 24 ч',v?.used,v?.limit],
+  ['Поиск · 1 ч',d?.hour_used,d?.settings?.hour_limit],
+  ['Поиск · 24 ч',d?.day_used,d?.settings?.day_limit],
+  ['Реакции · 1 ч',p?.hour_used,p?.settings?.hour_limit],
+  ['Реакции · 24 ч',r?.used??p?.day_used,r?.limit??p?.day_limit],
+  ['Реакции · 1 мин',p?.minute_used,p?.settings?.minute_limit]
+ ];
+ return budgets.filter(([,used,max])=>Number.isSafeInteger(used)&&used>=0&&Number.isSafeInteger(max)&&max>0)
+  .map(([label,used,max])=>({label,used,max,near:used*5>=max*4,full:used>=max,
+    pct:Math.floor(used*100/max),left:Math.max(0,max-used)}));
+}
+function limitTime(stamp){
+ return new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Moscow',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',second:'2-digit'}).format(stamp*1000)+' МСК';
+}
+function limitSummary(row,stamp,compact=false){
+ const safety=row.safety||row.account_safety;
+ if(!row.account)return '';
+ const duration=Number.isFinite(row.cooldown_until)&&row.cooldown_until>stamp;
+ const active=limitRows(row).filter(x=>x.near).sort((a,b)=>Number(b.full)-Number(a.full)||b.pct-a.pct);
+ const notices=[];
+ if(safety?.code==='SPAM_RESTRICTED'&&safety.blocked){
+  notices.push(['stop',(safety.message?.includes('PEER_FLOOD')?'PEER_FLOOD':'Ограничение Telegram')+' · Автозапуск остановлен. Нужна ручная проверка.']);
+ }
+ if(duration)notices.push(['stop','FLOOD_WAIT · Пауза до '+limitTime(row.cooldown_until)+'.']);
+ if(!notices.length&&active.length){
+  const b=active[0];
+  const short='ZAVOD · '+b.label+' · '+number(b.used)+' из '+number(b.max);
+  notices.push([b.full?'full':'near',short+(b.used>b.max?' · лимит превышен':b.full?' · лимит исчерпан':' · осталось '+number(b.left))+(active.length>1?' · ещё '+number(active.length-1):'')]);
+ }
+ if(!notices.length)return '';
+ const slot=compact?'':'№'+number(row.active_account??accountSlot)+' · ';
+ return '<div class="limit-flags" role="status">'+notices.map(([type,label])=>
+  '<p class="limit-flag '+type+'">'+esc(slot+label)+'</p>').join('')+'</div>';
+}
+function limitDetails(row){
+ const budgets=limitRows(row);
+ if(!budgets.length)return '';
+ return '<div class="limit-detail"><strong>Лимиты ZAVOD</strong><p>Предупреждение с 80% по каждому лимиту. Вероятность блокировки Telegram неизвестна.</p>'+
+ budgets.map(b=>'<div class="limit-line '+(b.full?'full':b.near?'near':'')+'"><div><span>'+esc(b.label)+'</span><b>'+number(b.used)+' / '+number(b.max)+'</b></div>'+
+ quotaMeter(b.label,b.used,b.max)+'<small>'+(b.used>b.max?'Превышение на '+number(b.used-b.max):b.full?'Лимит исчерпан':'Осталось '+number(b.left))+'</small></div>').join('')+'</div>';
+}
+function selectedLimitNotice(){
+ if((page==='overview'&&dashboardFeatures()&&dashboardMode!=='task'&&dashboardData&&!dashboardError)||!state.account||Number(state.active_account??accountSlot)!==Number(accountSlot))return '';
+ return limitSummary(state,Date.now()/1000);
+}
+
 const fleetReasons={manual:'Вы остановили все задания',automatic:'За час ограничения получили несколько аккаунтов',upgrade:'После обновления нужна проверка аккаунтов'};
-const fleetCodes={ACCOUNT_FROZEN:'Заморозка',ACCOUNT_BANNED:'Блокировка',ACCOUNT_DELETED:'Аккаунт удалён',SPAM_RESTRICTED:'Ограничены действия',SESSION_REVOKED:'Сеанс отозван',SESSION_DUPLICATED:'Дублирование сеанса',SESSION_EXPIRED:'Сеанс истёк',SESSION_INVALID:'Сеанс недействителен',ACTION_UNCERTAIN:'Нет подтверждения действий',ACCOUNT_CHECK_REQUIRED:'Нужна проверка',review:'Общая пауза снята вручную',...fleetReasons};
+const fleetCodes={FLOOD_WAIT:'Пауза по запросу Telegram',ACCOUNT_FROZEN:'Заморозка',ACCOUNT_BANNED:'Блокировка',ACCOUNT_DELETED:'Аккаунт удалён',SPAM_RESTRICTED:'Ограничены действия',SESSION_REVOKED:'Сеанс отозван',SESSION_DUPLICATED:'Дублирование сеанса',SESSION_EXPIRED:'Сеанс истёк',SESSION_INVALID:'Сеанс недействителен',ACTION_UNCERTAIN:'Нет подтверждения действий',ACCOUNT_CHECK_REQUIRED:'Нужна проверка',review:'Общая пауза снята вручную',...fleetReasons};
 const fleetSteps={view:'просмотр',reaction:'реакция',masslook:'поиск историй',scan:'проверка чата',people_import:'проверка списка',channel_posts:'публикация',channel:'создание канала',stories:'чтение историй',read:'чтение',check:'проверка статуса',profile:'изменение профиля'};
 let fleetBusy=false;
 function fleetPanel(){
- const g=state.fleet_safety;if(!g)return '';
+ const g=state.fleet_safety;if(!g)return selectedLimitNotice();
  const warn=g.held||g.attention;
  return `<section class="guard-bar${warn?' alert':''}" aria-label="Защита аккаунтов">
  <div class="guard-lead" role="status"><strong>${g.held?'Все задания на паузе':'Защита аккаунтов'}</strong>
  <span>${g.held?esc(fleetReasons[g.reason]||'Общая пауза включена'):(g.attention?'Требуют проверки · '+number(g.attention):'Автостоп включён')}</span>
  ${g.delete_at?`<b>№${number(g.deadline_slot)} · риск удаления ${esc(dashboardDate(g.delete_at))} МСК</b>`:''}</div>
  <div class="guard-actions">${button('fleet-report',g.held?'Проверить аккаунты':'Журнал','light small',fleetBusy?'disabled':'','lock')}
- ${!g.held?button('fleet-pause',fleetBusy?'Останавливаем…':'Пауза для всех','guard-stop small',fleetBusy?'disabled':'','pause'):''}</div></section>`;
+ ${!g.held?button('fleet-pause',fleetBusy?'Останавливаем…':'Пауза для всех','guard-stop small',fleetBusy?'disabled':'','pause'):''}</div></section>`+selectedLimitNotice();
 }
 function drawFleet(){const el=document.getElementById('guard-panel');if(el)el.innerHTML=fleetPanel();}
 function guardAccount(row){
  const active=row.status==='active',recovered=row.status==='recovered';
- const status=recovered?'Нужна ручная проверка':active?(row.checked_at?'Ограничений не выявлено':'Нет сигналов'):(fleetCodes[row.code]||'Требует проверки');
- return `<div class="guard-row${active?'':' flagged'}"><div><strong>№${number(row.slot)} · ${esc(status)}</strong>
+ const waiting=row.cooldown_until>Date.now()/1000;
+ const status=recovered?'Нужна ручная проверка':active&&waiting?'Пауза Telegram':active?(row.checked_at?'Ограничений не выявлено':'Нет сигналов'):(fleetCodes[row.code]||'Требует проверки');
+ return `<div class="guard-row${active&&!waiting?'':' flagged'}"><div><strong>№${number(row.slot)} · ${esc(status)}</strong>
  ${!active&&row.code?`<small>${esc(row.code)}</small>`:''}
+ ${waiting?`<b>FLOOD_WAIT · до ${esc(limitTime(row.cooldown_until))}</b>`:''}
  ${row.checked_at?`<small>Проверка · ${esc(dashboardDate(row.checked_at))} МСК</small>`:''}
  ${row.delete_at?`<b>Возможно удаление · ${esc(dashboardDate(row.delete_at))} МСК</b>`:''}</div>
  ${button('fleet-account','Статус','light small',`data-slot="${number(row.slot)}" aria-label="Статус аккаунта ${number(row.slot)}"`)}</div>`;
@@ -238,7 +290,9 @@ async function fleetReport(){
  state.fleet_safety={...state.fleet_safety,held:report.held,reason:report.reason,revision:report.revision};
  drawFleet();
  const rows=[...report.accounts].sort((a,b)=>(a.delete_at||Infinity)-(b.delete_at||Infinity)||Number(a.status==='active')-Number(b.status==='active')||a.slot-b.slot);
- const attention=rows.filter(r=>r.status!=='active'),others=rows.filter(r=>r.status==='active');
+ const stamp=Date.now()/1000;
+ const needsReview=r=>r.status!=='active'||r.cooldown_until>stamp;
+ const attention=rows.filter(needsReview),others=rows.filter(r=>!needsReview(r));
  const events=report.events.map(e=>`<li><time>${esc(dashboardDate(e.at))}${e.slot?' · №'+number(e.slot):''}</time><strong>${esc(fleetCodes[e.code]||'Событие защиты')}</strong>${e.slot?`<span>${esc(fleetSteps[e.operation]||'Действие не определено')}</span>`:''}</li>`).join('');
  showDialog(dialogTitle('Защита аккаунтов')+`<div class="guard-report">
  <div class="guard-note${report.held?' alert':''}"><strong>${report.held?'Общая пауза включена':'Автостоп включён'}</strong>
@@ -330,7 +384,7 @@ function queuePauseBanner(){
 }
 function render(){
  const opened=new Set([...document.querySelectorAll('details[data-keep][open]')].map(el=>el.dataset.keep));
- app.innerHTML=`<div class='app-shell'><aside class='sidebar'><a class='brand' href='#' data-tab='overview'><img src='/assets/icon.svg' alt=''><div class='brand-name'>ZAVOD <small>2.1</small></div></a><nav class='nav-list' aria-label='Основная навигация'>${nav()}</nav><div class='account-mini'><div class='avatar'>${state.account?esc(initials(state.account.name)):icon('account')}</div><div><strong>${state.account?esc(state.account.name):'Аккаунт '+accountSlot}</strong><small>${state.account?'Подключён':'Не подключён'}</small></div></div></aside><div class='workspace'><header class='topbar'><a class='mobile-brand' href='#' data-tab='overview'><img src='/assets/icon.svg' alt=''>ZAVOD <span>2.1</span></a><div class='breadcrumb'>${labels[page]}</div><div class='topbar-actions'>${accountPicker()}<button type='button' class='icon-btn' data-action='help' aria-label='Помощь'>${icon('info')}</button></div></header><main class='content'>${!server?`<div class='banner'>${icon('info')}<span><b>Предпросмотр интерфейса.</b> Сервер Telegram ещё не запущен. Импорт и задания станут доступны после запуска.</span></div>`:''}${state.storage_error?`<div class='banner error-banner'>${icon('info')}<span>${esc(state.storage_error)}</span></div>`:''}${state.cooldown_until>Date.now()/1000?`<div class='banner'>${icon('clock')}<span>Для аккаунта ${accountSlot} Telegram запросил паузу до ${esc(date(state.cooldown_until))}. Продолжим автоматически.</span></div>`:''}<div id="guard-panel">${fleetPanel()}</div>${safetyBanner()}${state.fleet_safety?.held?"":queuePauseBanner()}<div id='page-content'>${({overview:overview,sources:sourcesPage,audience:audiencePage,jobs:jobsPage,channels:channelsPage,account:accountPage}[page])()}</div></main></div><nav class='mobile-nav${dashboardFeatures()?' dashboard-enabled':''}' aria-label='Навигация с телефона'>${nav(true)}</nav></div>`;
+ app.innerHTML=`<div class='app-shell'><aside class='sidebar'><a class='brand' href='#' data-tab='overview'><img src='/assets/icon.svg' alt=''><div class='brand-name'>ZAVOD <small>2.1</small></div></a><nav class='nav-list' aria-label='Основная навигация'>${nav()}</nav><div class='account-mini'><div class='avatar'>${state.account?esc(initials(state.account.name)):icon('account')}</div><div><strong>${state.account?esc(state.account.name):'Аккаунт '+accountSlot}</strong><small>${state.account?'Подключён':'Не подключён'}</small></div></div></aside><div class='workspace'><header class='topbar'><a class='mobile-brand' href='#' data-tab='overview'><img src='/assets/icon.svg' alt=''>ZAVOD <span>2.1</span></a><div class='breadcrumb'>${labels[page]}</div><div class='topbar-actions'>${accountPicker()}<button type='button' class='icon-btn' data-action='help' aria-label='Помощь'>${icon('info')}</button></div></header><main class='content'>${!server?`<div class='banner'>${icon('info')}<span><b>Предпросмотр интерфейса.</b> Сервер Telegram ещё не запущен. Импорт и задания станут доступны после запуска.</span></div>`:''}${state.storage_error?`<div class='banner error-banner'>${icon('info')}<span>${esc(state.storage_error)}</span></div>`:''}<div id="guard-panel">${fleetPanel()}</div>${safetyBanner()}${state.fleet_safety?.held?"":queuePauseBanner()}<div id='page-content'>${({overview:overview,sources:sourcesPage,audience:audiencePage,jobs:jobsPage,channels:channelsPage,account:accountPage}[page])()}</div></main></div><nav class='mobile-nav${dashboardFeatures()?' dashboard-enabled':''}' aria-label='Навигация с телефона'>${nav(true)}</nav></div>`;
  document.querySelectorAll('details[data-keep]').forEach(el=>{if(opened.has(el.dataset.keep))el.open=true;});
  if(page==='audience')renderPeople();lockAccountPicker();
 }
@@ -363,17 +417,18 @@ function dashboardChart(rows=[]){
  return `<section class='card dashboard-chart'><div class='section-top'><h2>${dashboardData?.period==='day'?'Активность сегодня':'Активность за 24 часа'}</h2><span class='dashboard-legend'><span class='chart-view'>Просмотры</span><span class='chart-reaction'>Реакции</span></span></div><p class='field-hint'>Один столбец — один час. Время московское.</p><div class='dashboard-bars' role='img' aria-label='Почасовые просмотры и реакции. Точные значения доступны в списке под графиком.'>${rows.map((r,i)=>`<div class='dashboard-bar-pair ${i===dashboardHour?'selected':''}' title='${esc(dashboardTime(r.start))}–${esc(dashboardTime(r.end))}: ${number(r.views)} просмотров, ${number(r.reactions)} реакций'><span class='chart-view' style='--bar-height:${Math.round(100*(r.views||0)/maximum)}%'></span><span class='chart-reaction' style='--bar-height:${Math.round(100*(r.reactions||0)/maximum)}%'></span></div>`).join('')}</div><div class='dashboard-axis' aria-hidden='true'><span>${esc(dashboardTime(rows[0].start))}</span><span>${esc(dashboardTime(rows[12].start))}</span><span>${esc(dashboardTime(rows[23].end))}</span></div><div class='dashboard-hour-detail'><label class='field'><span>Выбрать час</span><select id='dashboard-hour'>${rows.map((r,i)=>`<option value='${i}' ${i===dashboardHour?'selected':''}>${esc(dashboardTime(r.start))}–${esc(dashboardTime(r.end))}</option>`).join('')}</select></label><p aria-live='polite'><b>${number(selectedHour.views)}</b> просмотров · <b>${number(selectedHour.reactions)}</b> реакций</p></div></section>`;
 }
 function dashboardAccountCard(row){
- const s=row.stats||{},v=row.view_budget||{},r=row.reaction_budget||{},d=row.discovery||{},a=row.account||{},phoneSupported=state.dashboard_version===2;
- const waits={manual:'Ручная пауза',account:'Ограничение аккаунта',daily_limit:'Суточный лимит',view_limit:'Суточный лимит просмотров',reaction_limit:'Лимит реакций',flood_wait:'Ожидание Telegram',schedule:'Вне рабочего расписания',discovery_budget:'Бюджет поиска',uncertain:'Неподтверждённое действие'};
+ const s=row.stats||{},v=row.view_budget||{},d=row.discovery||{},a=row.account||{},phoneSupported=state.dashboard_version===2;
+ const waits={fleet:'Общая пауза',manual:'Ручная пауза',account:'Ограничение аккаунта',daily_limit:'Суточный лимит',view_limit:'Суточный лимит просмотров',reaction_limit:'Лимит реакций',flood_wait:'Ожидание Telegram',schedule:'Вне рабочего расписания',discovery_budget:'Бюджет поиска',uncertain:'Неподтверждённое действие'};
  const compact={running:'Работает',queued:'В очереди',waiting:'Ожидание',paused:'Пауза',restricted:'Ограничен',idle:'Простой'};
  const messages=[];
  if(row.safety?.blocked)messages.push(row.safety.message||'Действия аккаунта приостановлены.');
- if(row.cooldown_until>(dashboardData?.as_of||0))messages.push('Telegram запросил паузу до '+dashboardDate(row.cooldown_until)+'.');
+ if(row.cooldown_until>(dashboardData?.as_of||0))messages.push('FLOOD_WAIT · до '+limitTime(row.cooldown_until)+'. Другие паузы сохраняются.');
  if(row.schedule?.allowed===false)messages.push('Вне расписания. Следующий запуск: '+dashboardDate(row.schedule.next_open_at)+'.');
  if(d.next_available_at)messages.push('Бюджет поиска восстановится после '+dashboardDate(d.next_available_at)+'.');
  return `<article class='card dashboard-account'><div class='dashboard-account-heading'><div><h3><span title='${esc(a.name||'Аккаунт')}'>${esc(a.name||'Аккаунт')}</span><small>№${number(row.slot)}</small></h3><p>${a.username?'@'+esc(a.username):'Без юзернейма'}</p><p class='dashboard-phone' title='Номер телефона аккаунта'>${a.phone?esc(a.phone):phoneSupported?'Телефон не загружен':'Телефон: после обновления'}</p></div><span class='tag ${['running','queued','waiting','paused'].includes(row.status)?row.status:row.status==='restricted'?'failed':'done'}' title='${esc(dashboardStatuses[row.status]||'Нет данных')}'>${esc(compact[row.status]||dashboardStatuses[row.status]||'Нет данных')}</span></div>
  <dl class='dashboard-account-stats' aria-label='Статистика аккаунта'><div><dt>Историй</dt><dd>${number(s.views)}</dd></div><div><dt>Авторов</dt><dd>${number(s.authors)}</dd></div><div><dt>Реакций</dt><dd>${number(s.reactions)}</dd></div><div><dt title='Историй без подтверждения' aria-label='Историй без подтверждения'>Без подтв.</dt><dd>${number(s.unconfirmed_stories)}</dd></div></dl>${dashboardQueue(row.tasks)}
- <div class='dashboard-card-footer'><details data-keep='dashboard-account-${number(row.slot)}'><summary>Лимиты и ожидание</summary>${messages.length?`<p class='dashboard-account-note'>${messages.map(esc).join('<br>')}</p>`:''}<p>Лимиты ниже действуют за скользящие 24 часа и не обнуляются в полночь.</p><p>Просмотры: <b>${number(v.used)} / ${number(v.limit)}</b>, осталось ${number(v.remaining)}. Подтверждено ${number(v.confirmed)}, без подтверждения ${number(v.unconfirmed)}.${v.next_available_at?' Следующее место освободится после '+esc(dashboardDate(v.next_available_at))+'.':''}</p><p>Реакции: <b>${number(r.used)} / ${number(r.limit)}</b>, осталось ${number(r.remaining)}. Неподтверждённых реакций: ${number(s.unconfirmed_reactions)}.</p><p>Поисковые запросы: ${number(d.hour_used)} / ${number(d.settings?.hour_limit)} за час; ${number(d.day_used)} / ${number(d.settings?.day_limit)} за сутки.</p><p>Автореакции ${row.safety?.reactions_enabled?'включены':'выключены'}.</p>${(row.waits||[]).map(w=>`<p>${esc(waits[w.pause_reason]||'Ожидание задания')}: ${number(w.steps)} этапов${w.next_run?', продолжение после '+esc(dashboardDate(w.next_run)):''}.</p>`).join('')}<p class='muted'>${phoneSupported?'Если номер ещё не загружен, откройте профиль аккаунта и нажмите «Обновить из Telegram».':'Номер телефона появится после обновления серверного модуля.'}</p></details>${button('dashboard-account','Открыть','light small',`data-slot='${number(row.slot)}' aria-label='Открыть статистику аккаунта ${number(row.slot)}'`)}</div></article>`;
+ ${limitSummary(row,dashboardData?.as_of||Date.now()/1000,true)}
+ <div class='dashboard-card-footer'><details data-keep='dashboard-account-${number(row.slot)}'><summary>Лимиты и ожидание</summary>${messages.length?`<p class='dashboard-account-note'>${messages.map(esc).join('<br>')}</p>`:''}${limitDetails(row)}<p>Периоды скользящие. Сброс статистики в полночь не сбрасывает лимиты.</p><p>Просмотры за 24 ч · подтверждено ${number(v.confirmed)}, без подтверждения ${number(v.unconfirmed)}.${v.next_available_at?' Следующее место освободится после '+esc(dashboardDate(v.next_available_at))+' МСК.':''}</p><p>Автореакции ${row.safety?.reactions_enabled?'включены':'выключены'}.</p>${(row.waits||[]).map(w=>`<p>${esc(waits[w.pause_reason]||'Ожидание задания')}: ${number(w.steps)} этапов${w.next_run?', продолжение после '+esc(dashboardDate(w.next_run)):''}.</p>`).join('')}<p class='muted'>${phoneSupported?'Если номер ещё не загружен, откройте профиль аккаунта и нажмите «Обновить из Telegram».':'Номер телефона появится после обновления серверного модуля.'}</p></details>${button('dashboard-account','Открыть','light small',`data-slot='${number(row.slot)}' aria-label='Открыть статистику аккаунта ${number(row.slot)}'`)}</div></article>`;
 }
 function dashboardTaskPicker(){
  const tasks=dashboardTasks?.tasks||[],selectedTask=dashboardTaskData?.task;

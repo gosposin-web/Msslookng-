@@ -11,7 +11,7 @@ from .accounts import scoped_sql
 from .account_safety import state as safety_state
 from .discovery import settings as discovery_settings, _budget as discovery_budget
 from .policy import VIEW_LIMIT_24H, REACTION_LIMIT_24H, WINDOW_SECONDS
-from .reaction_limits import attempt_timestamps
+from .reaction_limits import attempt_timestamps, settings as reaction_settings
 from .source_store import SourceStoreError
 from .task_reports import REACTION_REASONS, reaction_stats
 from .work_schedule import state as schedule_state
@@ -111,7 +111,11 @@ def _account(db, account, stamp):
     # Only reporting resets at midnight. Safety budgets retain their rolling 24h ledger.
     budget = _allowance([r['stamp'] for r in ledger], VIEW_LIMIT_24H, stamp)
     budget.update(confirmed=sum(r['confirmed'] for r in ledger), unconfirmed=sum(not r['confirmed'] for r in ledger))
-    status = ('restricted' if safety['status'] != 'active' else 'running' if counts['running'] else
+    attempts = attempt_timestamps(db, uid, cutoff)
+    pacing = reaction_settings(db)
+    status = ('restricted' if safety['status'] != 'active' else
+              'waiting' if cooldown and cooldown['value']>stamp and (counts['queued'] or counts['running']) else
+              'running' if counts['running'] else
               'waiting' if (counts['queued'] or counts['waiting']) and
               (not schedule['allowed'] or (cooldown and cooldown['value']>stamp) or (counts['waiting'] and not counts['queued'])) else
               'queued' if counts['queued'] else 'paused' if counts['paused'] else 'idle')
@@ -119,7 +123,10 @@ def _account(db, account, stamp):
             'stats': {'views': len(confirmed), 'authors': len(authors), 'reactions': len(sent),
                       'unconfirmed_stories': len(unknown), 'unconfirmed_reactions': reaction_unknown},
             'tasks': counts, 'view_budget': budget,
-            'reaction_budget': _allowance(attempt_timestamps(db, uid, cutoff), REACTION_LIMIT_24H, stamp),
+            'reaction_budget': _allowance(attempts, REACTION_LIMIT_24H, stamp),
+            'reaction_pacing': {'settings': pacing,
+                                'minute_used': sum(t>stamp-60 for t in attempts),
+                                'hour_used': sum(t>stamp-3600 for t in attempts)},
             'discovery': discovery_budget(db, uid, discovery_settings(db), stamp),
             'safety': {'blocked': safety['status'] != 'active', 'status': safety['status'],
                        'code': safety['code'], 'message': safety['message'],

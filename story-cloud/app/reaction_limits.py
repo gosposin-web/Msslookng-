@@ -44,7 +44,18 @@ def save_settings(db,values):
     return pacing_budget(db)
 
 
-def record_flood_wait(db,seconds):
+def require_no_flood_wait(db):
+    """Recheck the stored deadline inside the account lock and at RPC dispatch."""
+    row=db.one("SELECT value FROM runtime WHERE key='telegram_wait_until'")
+    remaining=row['value']-now() if row else 0
+    if remaining>0:
+        from .account_access import rate_limit_error
+        error=rate_limit_error(remaining)
+        error.cached_restriction=True
+        raise error
+
+
+def record_flood_wait(db,seconds,*,operation=''):
     """Deduplicate the same rejection flowing through several error handlers."""
     stamp=now();seconds=max(1,int(seconds));deadline=stamp+seconds
     with db.connect() as c:
@@ -54,6 +65,9 @@ def record_flood_wait(db,seconds):
         deadline=max(deadline,old_deadline)
         rows={r['key']:r['value'] for r in c.execute("SELECT key,value FROM runtime WHERE key IN ('reaction_flood_level','reaction_flood_last_at')")}
         if old_deadline<=stamp:
+            if hasattr(c,'slot'):
+                from .fleet_safety import restriction
+                restriction(c,'FLOOD_WAIT',operation,stamp)
             level=min(3,rows.get('reaction_flood_level',0)+1) if rows.get('reaction_flood_last_at',0)>stamp-WINDOW_SECONDS else 1
             for key,value in [('reaction_flood_level',level),('reaction_flood_last_at',stamp)]:
                 c.execute('INSERT INTO runtime VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,value))

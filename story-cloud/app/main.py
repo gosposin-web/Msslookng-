@@ -32,7 +32,8 @@ from .dialogs import DialogReader
 from .progress import Operations, mark_stage
 from .channels import create_channel as create_owned_channel, sync_channels
 from .account_appeal import begin_appeal, stop_appeal, public_appeal
-from .reaction_limits import pacing_budget, save_settings as save_reaction_settings, record_flood_wait
+from .reaction_limits import (pacing_budget, save_settings as save_reaction_settings,
+                              record_flood_wait, require_no_flood_wait)
 from .work_schedule import state as work_state, save as save_work_schedule
 from .channel_posts import MAX_CHANNEL_POSTS
 from .telegram import TelegramError, TelegramGateway, normalize_chat, api_credentials, PROFILE_GUARD
@@ -301,7 +302,10 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
             return JSONResponse({'detail':fleet_safety.MESSAGE,'code':'FLEET_HELD'},status_code=409)
         with operations.track(request,db.slot,login):
             response=await call_next(request)
-            if storage and request.url.path.startswith('/api/') and request.method not in ('GET','HEAD','OPTIONS') and response.status_code<400:
+            # A read or failed mutation may have just recorded a Telegram restriction.
+            if storage and request.url.path.startswith('/api/') and (
+                    (request.method not in ('GET','HEAD','OPTIONS') and response.status_code<400)
+                    or response.status_code in (400,429)):
                 try:
                     mark_stage('save')
                     await storage.flush()
@@ -601,10 +605,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
         return {'ok':True}
 
     def check_telegram_cooldown():
-        wait = db.one("SELECT value FROM runtime WHERE key='telegram_wait_until'")
-        if wait and wait['value'] > now():
-            raise AccountAccessError('RATE_LIMIT','Telegram попросил подождать.',
-                                     'Повторите после завершения паузы Telegram.',retry_after=wait['value']-now())
+        require_no_flood_wait(db)
 
     def error_response(exc, *, import_stage=''):
         error = account_error(exc)
@@ -615,7 +616,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
             logging.getLogger('uvicorn.error.story_cloud').warning(
                 'account_import_failed slot=%s code=%s stage=%s diagnostic_id=%s',
                 db.slot,error.code,import_stage,payload.get('diagnostic_id',''))
-        if error.retry_after:
+        if error.retry_after and not getattr(error,'cached_restriction',False):
             record_flood_wait(db,error.retry_after)
         status = 429 if error.retry_after else 500 if error.code=='CLIENT_INTERNAL_ERROR' else 400
         return JSONResponse(payload,status_code=status,

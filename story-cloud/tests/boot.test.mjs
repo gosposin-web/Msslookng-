@@ -1679,3 +1679,48 @@ test('Fleet report never runs Telegram checks on open or reports success after f
  const legacy=await harness(normal);
  assert.doesNotMatch(legacy.elements['#app'].innerHTML,/Пауза для всех/);
 });
+
+test('Local limits warn at exactly 80 percent without interpreting them as a Telegram score',async()=>{
+ const h=await harness(normal);
+ const row={account:{slot:1},view_budget:{used:79,limit:100,confirmed:55},discovery:{settings:{hour_limit:300}}};
+ const render=()=>vm.runInContext('limitSummary('+JSON.stringify(row)+',100,true)',h.context);
+ assert.equal(render(),'');
+ row.view_budget.used=80;
+ assert.match(render(),/ZAVOD.*Просмотры.*80 из 100.*осталось 20/);
+ row.view_budget.used=100;
+ assert.match(render(),/лимит исчерпан/);
+ row.view_budget.used=104;
+ assert.match(render(),/лимит превышен/);
+ const details=vm.runInContext('limitDetails('+JSON.stringify(row)+')',h.context);
+ assert.match(details,/Превышение на 4/);
+ assert.match(details,/max="100" value="100"/);
+ assert.doesNotMatch(details,/NaN|undefined|осталось -/i);
+ row.view_budget.limit=0;
+ assert.equal(render(),'');
+});
+
+test('A Telegram stop takes precedence over local alerts, expires at the reported time and stays account-local',async()=>{
+ const h=await harness(normal);
+ const row={account:{slot:1},cooldown_until:200,discovery:{settings:{hour_limit:50},hour_used:45}};
+ const render=t=>vm.runInContext('limitSummary('+JSON.stringify(row)+','+t+',true)',h.context);
+ assert.match(render(199),/FLOOD_WAIT.*МСК/);
+ assert.doesNotMatch(render(199),/Поиск|автоматически/);
+ assert.match(render(200),/Поиск.*осталось 5/);
+ row.safety={blocked:true,code:'SPAM_RESTRICTED',message:'PEER_FLOOD <img src=x>'};
+ assert.match(render(300),/PEER_FLOOD.*ручная проверка/);
+ assert.doesNotMatch(render(300),/FLOOD_WAIT|Поиск|<img/);
+ const cleared=vm.runInContext("state={account:null,active_account:1,cooldown_until:Date.now()/1000+3600};selectedLimitNotice()",h.context);
+ assert.equal(cleared,'');
+});
+
+test('All-account cards use recorded attempts and rolling limits without issuing new requests',async()=>{
+ const data=dayDashboardFixture(Date.UTC(2026,11,26,10)/1000);
+ const row=data.accounts[0];
+ row.reaction_pacing={settings:{hour_limit:7,minute_limit:1},hour_used:6,minute_used:0};
+ const h=await harness(path=>path.startsWith('/api/dashboard?')?json(data):dayDashboardState(path));
+ const html=h.elements['#app'].innerHTML;
+ assert.match(html,/Реакции · 1 ч · 6 из 7 · осталось 1/);
+ assert.match(html,/Лимиты ZAVOD/);
+ assert.equal(h.requests.filter(r=>r.path.startsWith('/api/dashboard?')).length,1);
+ assert.ok(!h.requests.some(r=>r.options.method&&r.options.method!=='GET'));
+});

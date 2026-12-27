@@ -123,7 +123,8 @@ def status(db):
     rows = summary.pop('accounts')
     deadlines = [(r['delete_at'],r['slot']) for r in rows if r['delete_at'] and r['status']=='frozen']
     summary['delete_at'],summary['deadline_slot'] = min(deadlines, default=(0,0))
-    summary['attention'] = sum(r['status']!='active' for r in rows)
+    stamp = now()
+    summary['attention'] = sum(r['status']!='active' or r['cooldown_until']>stamp for r in rows)
     return summary
 
 
@@ -156,7 +157,8 @@ def report(db, *, history=True):
         for slot in _slots():
             with _slot(c, slot):
                 row = c.execute("""SELECT COALESCE(s.status,'active') status,COALESCE(s.code,'') code,
-                    COALESCE(s.checked_at,0) checked_at, COALESCE(s.delete_at,0) delete_at
+                    COALESCE(s.checked_at,0) checked_at, COALESCE(s.delete_at,0) delete_at,
+                    COALESCE((SELECT value FROM runtime WHERE key='telegram_wait_until'),0) cooldown_until
                     FROM account a LEFT JOIN account_safety s ON a.user_id=s.account_id WHERE a.id=1""").fetchone()
                 if row:
                     result['accounts'].append(dict(row) | {'slot':slot})

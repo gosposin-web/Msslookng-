@@ -166,6 +166,8 @@ class TelegramGateway(AppealGateway):
                 await asyncio.wait_for(client.disconnect(),timeout=5)
 
     async def client_for_account(self, *, for_recovery=False):
+        from .reaction_limits import require_no_flood_wait
+        require_no_flood_wait(self.db)
         if not for_recovery:
             from .account_safety import require_active
             require_active(self.db)
@@ -207,8 +209,10 @@ class TelegramGateway(AppealGateway):
         if not callable(original) or getattr(client,'_story_safety_hook',False):return
         from .account_safety import protect, require_active
         from .account_access import account_error
+        from .reaction_limits import record_flood_wait, require_no_flood_wait
         async def guarded(sender,request,*args,**kwargs):
             check_profile_guard()
+            require_no_flood_wait(self.db)
             config=isinstance(request,functions.help.GetAppConfigRequest)
             self_read=(isinstance(request,functions.users.GetUsersRequest) and len(request.id)==1
                        and isinstance(request.id[0],types.InputUserSelf))
@@ -225,12 +229,18 @@ class TelegramGateway(AppealGateway):
                 from .discovery import before_rpc
                 await before_rpc(request)
                 require_active(self.db)
+                require_no_flood_wait(self.db)
             check_profile_guard()
             try:return await original(sender,request,*args,**kwargs)
             except Exception as exc:
-                if not recovery:
-                    from .fleet_safety import rpc_operation
-                    protect(self.db,account_error(exc),operation=rpc_operation(request))
+                from .fleet_safety import rpc_operation
+                error=account_error(exc)
+                if error.retry_after:
+                    # Preserve the wait even if a higher-level helper handles
+                    # the original exception as a partial read or lookup miss.
+                    record_flood_wait(self.db,error.retry_after,operation=rpc_operation(request))
+                elif not recovery or error.code=='SPAM_RESTRICTED':
+                    protect(self.db,error,operation=rpc_operation(request))
                 raise
         client._call=guarded
         client._story_safety_hook=True
