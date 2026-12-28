@@ -24,6 +24,7 @@ class DB:
         with self.connect() as c:
             c.executescript('''
                 PRAGMA journal_mode=WAL;
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS account (
                     id INTEGER PRIMARY KEY CHECK(id=1), user_id TEXT NOT NULL,
                     name TEXT NOT NULL, username TEXT, credential BLOB NOT NULL,

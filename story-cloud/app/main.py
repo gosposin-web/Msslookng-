@@ -27,7 +27,7 @@ from .archive import ArchiveError, MAX_UPLOAD, extract_tdata
 from .config import Config
 from .db import DB, now
 from . import fleet_safety
-from .accounts import AccountHub, MAX_ACCOUNTS
+from .accounts import AccountHub, MAX_ACCOUNTS, QUEUE_SLOTS
 from .dialogs import DialogReader
 from .progress import Operations, mark_stage
 from .channels import create_channel as create_owned_channel, sync_channels
@@ -273,12 +273,14 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
             for task in tasks:
                 with suppress(asyncio.CancelledError):
                     await task
-            await hub.close()
-            if storage_task:
-                storage_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await storage_task
-                await storage.close()
+            try:
+                if storage_task:
+                    storage_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await storage_task
+                    await storage.close()
+            finally:
+                await hub.close()
 
     app=FastAPI(title='ZAVOD 2.1',lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
     app.state.hub=hub
@@ -288,6 +290,10 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
     app.state.storage=storage
     app.add_middleware(BodyLimitMiddleware)
     app.add_middleware(GZipMiddleware,minimum_size=1024,compresslevel=6)
+
+    @app.exception_handler(SnapshotError)
+    async def unavailable_storage(request, exc):
+        return JSONResponse({'detail':str(exc)},status_code=503)
 
     @app.exception_handler(RequestValidationError)
     async def proxy_validation_error(request,exc):
@@ -305,6 +311,14 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 login=authenticated(request)
             except HTTPException as exc:
                 return JSONResponse({'detail':exc.detail},status_code=exc.status_code)
+        if login and db.slot > QUEUE_SLOTS and request.method=='POST':
+            path=request.url.path
+            if (path.startswith(('/api/sources','/api/source-imports/','/api/jobs/','/api/masslook/',
+                                 '/api/people','/api/account/safety/'))
+                    or path in ('/api/account/recovery/appeal','/api/account/recovery/watch',
+                                '/api/account/discovery','/api/account/work-schedule')):
+                return JSONResponse({'detail':'Этот слот предназначен для управления профилем без фоновых заданий.',
+                                     'code':'MANAGEMENT_ONLY'},status_code=409)
         if login and request.method=='POST' and fleet_safety.blocked_path(request.url.path) and fleet_safety.held(db):
             return JSONResponse({'detail':fleet_safety.MESSAGE,'code':'FLEET_HELD'},status_code=409)
         with operations.track(request,db.slot,login):
@@ -340,7 +354,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
         raw=raw or '1'
         if not re.fullmatch(r'[1-9][0-9]?',raw) or int(raw)>MAX_ACCOUNTS:
             return JSONResponse({'detail':f'Выберите аккаунт от 1 до {MAX_ACCOUNTS}.'},status_code=400)
-        token=hub.bind(int(raw))
+        token=hub.bind(1 if request.url.path.startswith('/api/auth/') else int(raw))
         try:
             return await call_next(request)
         finally:
@@ -364,7 +378,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                     raise HTTPException(403,'Обновите страницу и повторите действие.')
             return login
         token=request.cookies.get(COOKIE,'')
-        login=db.one('SELECT * FROM logins WHERE token_hash=? AND expires>?',
+        login=hub.databases[1].one('SELECT * FROM logins WHERE token_hash=? AND expires>?',
                      (hashlib.sha256(token.encode()).hexdigest(),now())) if token else None
         if not login:
             raise HTTPException(401,'Войдите в панель.')
@@ -460,7 +474,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
 
     @app.get('/api/accounts')
     def accounts(login=Depends(authenticated)):
-        return {'accounts':hub.public_accounts(),'active_account':db.slot,'max_accounts':MAX_ACCOUNTS}
+        return {'accounts':hub.public_accounts(),'active_account':db.slot,'max_accounts':MAX_ACCOUNTS,'queue_slots':QUEUE_SLOTS}
 
     @app.get('/api/account/progress')
     async def current_progress(request: Request,login=Depends(authenticated)):
@@ -468,6 +482,10 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
 
     @app.get('/api/state')
     def state(request: Request,login=Depends(authenticated)):
+        with db.panel_state() as selected:
+            return state_response(request, selected)
+
+    def state_response(request, db):
         counts=db.one("SELECT COUNT(*) people,COALESCE(SUM(EXISTS(SELECT 1 FROM json_each(p.stories) s WHERE json_extract(s.value,'$.expires')>?)),0) active FROM people p",(now(),))
         sources=db.all('''SELECT s.*,(SELECT COUNT(*) FROM source_people sp WHERE sp.source_id=s.id) AS collected,
                           j.status scan_status,j.message scan_message,j.id scan_id
@@ -510,11 +528,11 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                            WHERE j.hidden=0 AND NOT EXISTS(SELECT 1 FROM masslook_tasks t WHERE t.request_id='legacy_'||i.id)
                            GROUP BY i.id ORDER BY i.created_at DESC,i.rowid DESC LIMIT 5''')
         budget=db.view_budget()
-        payload={'account':db.public_account(),'accounts':hub.public_accounts(),'active_account':db.slot,'max_accounts':MAX_ACCOUNTS,'module_version':2,'workspace_version':1,'task_version':3,
+        payload={'account':db.public_account(),'accounts':hub.public_accounts(),'active_account':db.slot,'max_accounts':MAX_ACCOUNTS,'queue_slots':QUEUE_SLOTS,'module_version':2,'workspace_version':1,'task_version':3,
                 'proxy':hub.proxy_store.selected(db.slot),
                 'channels':db.all('SELECT id,title,username,created_at FROM channels ORDER BY created_at DESC LIMIT 100'),
                 'sources':sources,'jobs':jobs,'events':db.all('SELECT * FROM events ORDER BY id DESC LIMIT 50'),
-                'fleet_safety':fleet_safety.status(db),'job_counts':job_counts,'job_total':sum(job_counts.values()),'source_imports':imports,'queue_pause':queue_pause,
+                'fleet_safety':fleet_safety.status(hub.databases[1]),'job_counts':job_counts,'job_total':sum(job_counts.values()),'source_imports':imports,'queue_pause':queue_pause,
                 'masslook_tasks':list_tasks(db),
                 'max_file_chats':MAX_FILE_CHATS,'task_delete_version':1,
                 'discovery_version':1,'discovery':discovery_state(db),
@@ -531,7 +549,8 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 'telegram_api_configured':bool(config.telegram_api_id and config.telegram_api_hash) or config.public_api_defaults,
                 'telegram_api_mode':'custom' if config.telegram_api_id and config.telegram_api_hash else 'public' if config.public_api_defaults else 'required',
                 'auth_mode':'chatgpt' if config.bridge_secret else 'password',
-                'free_mode':config.free_mode,'storage_error':storage.error if storage else ''}
+                'free_mode':config.free_mode,'storage_error':storage.error if storage else '',
+                'storage_capacity':storage.capacity() if isinstance(storage,SnapshotStore) else None}
         return conditional_json(request,payload)
 
     @app.get('/api/proxies')
@@ -878,6 +897,8 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
 
     @app.post('/api/account/channels')
     async def channel_create(body: ChannelInput,login=Depends(authenticated)):
+        if db.slot > QUEUE_SLOTS and body.post_links:
+            raise HTTPException(409,'В этом слоте недоступен фоновый перенос публикаций.')
         need_account()
         if gateway.lock.locked():
             raise HTTPException(409,'Аккаунт занят. Приостановите задание или дождитесь окончания действия.')
@@ -1124,14 +1145,14 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
             if not 0<=offset<=2147483647 or len(search)>80:raise ValueError('Некорректные параметры списка заданий.')
             with hub.databases[1].connect() as c:
                 c.execute('BEGIN');reader=DashboardReader(c,db.slot)
-                result=task_options(reader,offset=offset,search=search) if reader.account() else {'tasks':[],'total':0,'offset':0,'limit':50,'search':search}
+                result=task_options(reader,offset=offset,search=search) if db.provisioned and reader.account() else {'tasks':[],'total':0,'offset':0,'limit':50,'search':search}
                 return conditional_json(request,result|{'active_account':db.slot})
         except ValueError as exc:raise HTTPException(422,str(exc)) from None
 
     @app.get('/api/dashboard/tasks/{kind}/{identifier}')
     def dashboard_task(request: Request,kind: str,identifier: str,login=Depends(authenticated)):
         try:
-            if len(identifier)>128:raise SourceStoreError('Задание не найдено.',404)
+            if len(identifier)>128 or not db.provisioned:raise SourceStoreError('Задание не найдено.',404)
             with hub.databases[1].connect() as c:
                 c.execute('BEGIN');reader=DashboardReader(c,db.slot)
                 if not reader.account():raise SourceStoreError('Задание не найдено.',404)

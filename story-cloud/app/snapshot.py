@@ -50,6 +50,11 @@ class SnapshotStore:
         self.base_bytes=0
         self.db.on_change=self.changed
 
+    def capacity(self):
+        # Expose only the most recent acknowledged size to the signed-in owner.
+        return {'database_bytes':len(self.last_snapshot) if self.last_snapshot else None,
+                'database_limit':MAX_DATABASE, 'wire_bytes':self.chain_bytes, 'wire_limit':MAX_WIRE}
+
     def changed(self):
         self.revision+=1
 
@@ -84,7 +89,20 @@ class SnapshotStore:
         return True
 
     def _snapshot_data(self):
-        # SQLite backup captures the WAL consistently, then produces a self-contained file.
+        # A pinned read transaction includes committed WAL pages. serialize()
+        # avoids writing and reading an entire temporary database per flush.
+        if hasattr(sqlite3.Connection, 'serialize'):
+            with self.db.connect() as source:
+                source.execute('BEGIN')
+                pages=source.execute('PRAGMA page_count').fetchone()[0]
+                size=source.execute('PRAGMA page_size').fetchone()[0]
+                if pages * size > MAX_DATABASE:
+                    raise SnapshotError('База превысила размер бесплатного режима.')
+                data=source.serialize()
+                if len(data)!=pages*size or not data.startswith(b'SQLite format 3\x00'):
+                    raise SnapshotError('Не удалось получить целый снимок базы.')
+                return data
+        # Fallback for builds without the SQLite serialization extension.
         with tempfile.TemporaryDirectory(prefix='story-checkpoint-') as folder:
             path=Path(folder)/'state.sqlite3'
             target=sqlite3.connect(path)
@@ -151,6 +169,9 @@ class SnapshotStore:
             self.base_bytes=len(frames[0])
             self.chain_bytes=len(response.content)
             self.restore_generation+=1
+            logging.getLogger('uvicorn.error.story_cloud').info(
+                'checkpoint_restored database_bytes=%d wire_bytes=%d patches=%d',
+                len(data),self.chain_bytes,self.patch_count)
         except Exception:
             raise SnapshotError('Сохранение не расшифровано. Проверьте постоянный ключ сервера.') from None
 
@@ -206,17 +227,24 @@ class SnapshotStore:
                 await asyncio.shield(pending)
 
     async def _flush(self,generation):
+        started=time.monotonic()
+        captured=encoded=None
+        stage='copy'
         try:
             self._check_generation(generation)
             revision=self.revision
             # Backup and encoding must not starve lease renewal or HTTP handlers.
             data=await asyncio.to_thread(self._snapshot_data)
+            captured=time.monotonic()
+            stage='encode'
             self._check_generation(generation)
             if data==self.last_snapshot:
                 self.saved=revision
                 self.error=''
                 return
             method,payload=await asyncio.to_thread(self._payload,data)
+            encoded=time.monotonic()
+            stage='upload'
             self._check_generation(generation)
             headers={'Content-Type':'application/octet-stream'}
             headers['If-Match' if self.etag else 'If-None-Match']=self.etag or '*'
@@ -250,12 +278,21 @@ class SnapshotStore:
             self.supports_patches=response.headers.get('X-Story-Snapshot-Codec')=='sqlite-pages-v1'
             self.saved=revision
             self.error=''
+            stage='saved'
         except SnapshotError as exc:
             if generation==self.restore_generation:
                 if self.error!=str(exc):
                     logging.getLogger('uvicorn.error.story_cloud').warning('storage_checkpoint_unavailable exception=SnapshotError')
                 self.error=str(exc)
             raise
+        finally:
+            ended=time.monotonic()
+            if ended-started>=5:
+                logging.getLogger('uvicorn.error.story_cloud').warning(
+                    'checkpoint_slow stage=%s copy_ms=%d encode_ms=%d upload_ms=%d',
+                    stage,round(((captured or ended)-started)*1000),
+                    round(((encoded or ended)-(captured or ended))*1000),
+                    round((ended-(encoded or ended))*1000))
 
     async def _lost(self,on_lost):
         self.ready=False

@@ -1857,3 +1857,26 @@ test('All-account cards use recorded attempts and rolling limits without issuing
  assert.equal(h.requests.filter(r=>r.path.startsWith('/api/dashboard?')).length,1);
  assert.ok(!h.requests.some(r=>r.options.method&&r.options.method!=='GET'));
 });
+
+test('Fifty slots keep the last profile separate from background jobs and report storage',async()=>{
+ const h=await harness((path,count,options)=>{
+  const slot=Number(options?.headers?.['X-Story-Account']||1);
+  if(path==='/api/state')return json(zavodTwoState(slot,{max_accounts:50,queue_slots:30,
+   storage_capacity:{database_bytes:13*1048576,database_limit:32*1048576}}));
+  return zavodTwoResponder(path,count,options);
+ });
+ await h.clickAction('go-account');
+ const account=()=>h.elements['#app'].innerHTML;
+ assert.match(account(),/<option value='50'/);
+ assert.doesNotMatch(account(),/<option value='51'/);
+ assert.match(account(),/База аккаунтов/);
+ assert.match(account(),/Свободно 19 МиБ/);
+ await h.changeField('account-picker','50');
+ assert.equal(vm.runInContext('accountSlot',h.context),50);
+ assert.match(account(),/Слот 50 · Управление профилем/);
+ assert.doesNotMatch(account(),/Бюджет поиска|Автореакции ·/);
+ await h.changeField('account-picker','51');
+ assert.equal(vm.runInContext('accountSlot',h.context),50);
+ await h.changeField('account-picker','1');
+ assert.doesNotMatch(account(),/Фоновые задания здесь/);
+});

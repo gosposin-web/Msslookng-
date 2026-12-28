@@ -122,7 +122,7 @@ def test_isolation_inventory_covers_the_existing_schema():
     assert tables - {'logins', 'login_failures'} <= SCOPED_TABLES
 
 
-@pytest.mark.parametrize('value', [0, 31, -1, True, '2', 1.5, None])
+@pytest.mark.parametrize('value', [0, 51, -1, True, '2', 1.5, None])
 def test_invalid_slots_are_rejected(value):
     with pytest.raises(ValueError):
         account_slot(value)
@@ -274,3 +274,58 @@ async def test_concurrent_contexts_remain_separate(tmp_path):
     assert proxy.slot == 1
     await hub.close()
     assert all(gateway.closed for gateway in hub.gateways.values())
+
+
+@pytest.mark.asyncio
+async def test_hub_reuses_writes_without_slot_or_transaction_leaks(tmp_path):
+    hub = AccountHub(tmp_path/'pool.db', None, Gateway, Worker, Storage)
+    first, other = hub.databases[1], hub.databases[30]
+    try:
+        with first.connect() as a:
+            a.execute("INSERT INTO events(level,message,created_at) VALUES ('info','first',1)")
+        with other.connect() as b:
+            assert b is a and not b.in_transaction and b.slot == 30
+            assert b.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            assert not b.execute("SELECT * FROM events").fetchall()
+            with first.connect() as separate:
+                assert separate is not b and separate.slot == 1
+        revision = hub.storage.revision
+        with pytest.raises(RuntimeError):
+            with other.connect() as c:
+                c.execute("INSERT INTO events(level,message,created_at) VALUES ('info','abort',2)")
+                raise RuntimeError('simulated rollback')
+        assert hub.storage.revision == revision
+        assert other.all("SELECT * FROM events") == []
+        assert first.one("SELECT message FROM events")['message'] == 'first'
+        await asyncio.gather(*(asyncio.to_thread(hub.databases[n].event, str(n)) for n in range(1,11)))
+        for n in range(1,11):
+            assert hub.databases[n].one('SELECT message FROM events ORDER BY id DESC LIMIT 1')['message'] == str(n)
+        assert len(hub._pool.idle) <= 3
+    finally:
+        await hub.close()
+    assert not hub._pool.idle
+
+
+@pytest.mark.asyncio
+async def test_existing_hub_adds_new_profile_schemas_only_on_demand(tmp_path):
+    from app.accounts import existing_slots
+    path = tmp_path/'sparse.db'
+    hub = AccountHub(path, None, Gateway, Worker)
+    try:
+        assert len(hub.databases) == 50 and len(hub.workers) == 30
+        assert not hub.public_accounts()
+        with hub.databases[1].connect() as c:
+            assert existing_slots(c) == tuple(range(1,31))
+        await asyncio.gather(*(asyncio.to_thread(hub.databases[50].account) for _ in range(3)))
+        add_account(hub.databases[50], 90050)
+        assert [x['slot'] for x in hub.public_accounts()] == [50]
+        with hub.databases[1].connect() as c:
+            assert existing_slots(c) == (*range(1,31),50)
+    finally:
+        await hub.close()
+    reopened = AccountHub(path, None, Gateway, Worker)
+    try:
+        assert reopened.databases[50].account()['user_id'] == '90050'
+        assert not reopened.databases[31].provisioned
+    finally:
+        await reopened.close()

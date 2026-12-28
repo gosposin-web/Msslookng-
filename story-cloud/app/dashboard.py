@@ -7,7 +7,7 @@ from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from . import db as clock
-from .accounts import scoped_sql
+from .accounts import scoped_sql, existing_slots
 from .account_safety import state as safety_state
 from .discovery import settings as discovery_settings, _budget as discovery_budget
 from .policy import VIEW_LIMIT_24H, REACTION_LIMIT_24H, WINDOW_SECONDS
@@ -149,7 +149,8 @@ def dashboard(hub, active_slot, *, scope='all'):
                'views': 0, 'reactions': 0} for i in range(24)]
     with hub.databases[1].connect() as c:
         c.execute('BEGIN')
-        for slot in (sorted(hub.databases) if scope == 'all' else [active_slot]):
+        for slot in existing_slots(c):
+            if scope == 'account' and slot != active_slot: continue
             reader = Reader(c, slot); account = reader.account()
             if not account: continue
             row = _account(reader, account, stamp)

@@ -18,7 +18,7 @@ def test_start_all_recovers_paused_files_even_when_global_gate_is_already_open(s
     from app.chat_files import parse_chat_file
     from app.masslook_tasks import create_task, list_tasks
     client, root, *_ = setup
-    slots = client.app.state.hub.databases
+    slots = {n:client.app.state.hub.databases[n] for n in client.app.state.hub.workers}
     raw = b'@sample_group_one\n@sample_group_two\n'
     parsed = parse_chat_file(raw, 'groups.txt')
     deadline = now() + 1200
@@ -147,7 +147,7 @@ def test_start_all_requires_a_stable_store_and_saves_before_ack(tmp_path, monkey
 
 def test_one_switch_controls_all_slots_without_editing_individual_jobs(setup):
     client, root, *_ = setup
-    slots = client.app.state.hub.databases
+    slots = {n:client.app.state.hub.databases[n] for n in client.app.state.hub.workers}
     ids = {}
     for slot, db in slots.items():
         add_account(db, 90000 + slot)
@@ -309,7 +309,7 @@ async def test_switch_survives_old_schema_migration_and_encrypted_restore(tmp_pa
     await store.close()
 
 
-def test_owner_stop_review_and_races_across_thirty_slots(setup):
+def test_owner_stop_review_and_races_across_fifty_slots(setup):
     client, root, _, _, _ = setup
     hub = client.app.state.hub
     ids = {}
@@ -333,7 +333,7 @@ def test_owner_stop_review_and_races_across_thirty_slots(setup):
     assert paused['held'] and paused['reason']=='manual'
     assert client.post('/api/safety/pause').json()==paused
     assert client.get('/api/state').json()['fleet_safety']==paused
-    assert len(client.get('/api/safety').json()['accounts'])==30
+    assert len(client.get('/api/safety').json()['accounts'])==50
     assert client.post('/api/account/safety/reactions',json={'enabled':True}).status_code==409
     assert client.post('/api/jobs/'+ids[30]+'/control',json={'action':'resume'}).status_code==409
     assert client.post('/api/masslook/tasks',json={}).status_code==409

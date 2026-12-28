@@ -306,3 +306,53 @@ def test_large_private_state_is_compressed_on_the_wire(setup):
     assert compressed.json() == plain.json()
     assert compressed.headers['Content-Encoding'] == 'gzip'
     assert int(compressed.headers['Content-Length']) < int(plain.headers['Content-Length']) / 5
+
+
+@pytest.mark.asyncio
+async def test_wal_multi_slot_checkpoint_roundtrip_with_partial_transaction(tmp_path):
+    from app.accounts import AccountHub
+    from test_accounts import Gateway, Worker, add_account
+    remote = PageRemote()
+    def make(name):
+        cfg=config(tmp_path/name)
+        return AccountHub(cfg.data_dir/'slots.db',None,Gateway,Worker,
+                          lambda db:SnapshotStore(db,cfg,transport=httpx.MockTransport(remote)))
+    first=make('before')
+    store=first.storage
+    try:
+        assert await store.acquire()
+        await store.restore()
+        store.ready=True
+        root=first.databases[1]
+        seed(root)
+        add_account(root, 90001)
+        await store.flush()
+        saved=store.capacity()
+        assert saved['database_bytes'] == len(store.last_snapshot)
+        add_account(first.databases[50],90050)
+        await store.flush()
+        assert store.capacity()['database_bytes']>saved['database_bytes']
+        root.event('committed')
+        with first.databases[50].connect() as c:
+            c.execute("INSERT INTO events(level,message,created_at) VALUES('info','in flight',1)")
+            await store.flush()
+            assert remote.uploads[-1][0]=='PATCH'
+            c.rollback()
+        assert store.saved < store.revision
+    finally:
+        await store.close()
+        await first.close()
+    second=make('after')
+    store=second.storage
+    try:
+        assert await store.acquire()
+        await store.restore()
+        assert [r['slot'] for r in second.public_accounts()]==[1,50]
+        assert not second.databases[31].provisioned
+        assert second.databases[1].one('SELECT message FROM events')['message']=='committed'
+        assert second.databases[50].all('SELECT * FROM events')==[]
+        assert second.databases[50].account()['user_id']=='90050'
+        assert second.databases[1].one('PRAGMA integrity_check')['integrity_check']=='ok'
+    finally:
+        await store.close()
+        await second.close()

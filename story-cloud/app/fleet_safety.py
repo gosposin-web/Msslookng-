@@ -4,6 +4,7 @@ import logging
 import sqlite3
 
 from .db import now
+from .accounts import QUEUE_SLOTS, existing_slots
 
 WINDOW = 3600
 TRIGGERS = ('ACCOUNT_FROZEN', 'ACCOUNT_BANNED', 'SPAM_RESTRICTED')
@@ -22,11 +23,6 @@ def _slot(c, slot):
         c.slot = original
 
 
-def _slots():
-    from .accounts import MAX_ACCOUNTS
-    return range(1, MAX_ACCOUNTS + 1)
-
-
 def install(db):
     """Called after all namespaces exist, including after an R2 restore."""
     with db.connect() as c:
@@ -42,7 +38,7 @@ def install(db):
             code TEXT NOT NULL, operation TEXT NOT NULL)''')
         # Late responses and already accepted queue requests must not re-arm a
         # job after a stop. Only internal numeric slots enter these identifiers.
-        for slot in _slots():
+        for slot in existing_slots(c):
             table = 'jobs' if slot == 1 else f'account_{slot}_jobs'
             for event in ('INSERT', 'UPDATE OF status'):
                 sqlite3.Connection.execute(c, f"""CREATE TRIGGER IF NOT EXISTS hold_{table}_{event.split()[0]}
@@ -55,7 +51,7 @@ def install(db):
             return
         # Never resume an existing installation's queues on upgrade. Empty
         # scratch databases are discarded by SQLite backup during restore.
-        for slot in _slots():
+        for slot in existing_slots(c):
             with _slot(c, slot):
                 if c.execute('SELECT 1 FROM account LIMIT 1').fetchone():
                     _stop(c, 'upgrade', now())
@@ -92,7 +88,7 @@ def _stop(c, reason, stamp):
     if c.execute('SELECT held FROM fleet_guard WHERE id=1').fetchone()[0]:
         return
     c.execute('UPDATE fleet_guard SET held=1,reason=?,changed_at=? WHERE id=1', (reason, stamp))
-    for slot in _slots():
+    for slot in existing_slots(c):
         with _slot(c, slot):
             _freeze_slot(c, stamp)
     _event(c, stamp, 0, reason)
@@ -142,7 +138,9 @@ _RESUMABLE = """
 
 def _resume_queues(c, stamp):
     """Run inside the switch transaction, only after an explicit Start all."""
-    for slot in _slots():
+    for slot in existing_slots(c):
+        if slot > QUEUE_SLOTS:
+            continue
         with _slot(c, slot):
             account = c.execute("""SELECT COALESCE(s.status,'active') AS state,
                 COALESCE((SELECT value FROM runtime WHERE key='telegram_wait_until'),0) AS deadline
@@ -206,7 +204,7 @@ def change(db, *, review=None):
             stamp = now()
             # Also catch writes finishing after the first stop. Never queue
             # anything or clear a Telegram restriction when lifting the latch.
-            for slot in _slots():
+            for slot in existing_slots(c):
                 with _slot(c, slot):
                     _freeze_slot(c, stamp)
             c.execute("UPDATE fleet_guard SET held=0,reason='',changed_at=? WHERE id=1", (stamp,))
@@ -223,7 +221,7 @@ def report(db, *, history=True):
         result['accounts'] = []
         queues = dict(enabled=0, resumable=0, blocked=0, review=0, idle=0)
         result['job_queues'] = queues
-        for slot in _slots():
+        for slot in existing_slots(c):
             with _slot(c, slot):
                 row = c.execute(f"""SELECT COALESCE(s.status,'active') status,COALESCE(s.code,'') code,
                     COALESCE(s.checked_at,0) checked_at, COALESCE(s.delete_at,0) delete_at,
