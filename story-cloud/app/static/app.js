@@ -272,10 +272,23 @@ function jobLabel(status){return switchAffects(status)?'Общая пауза':s
 function jobTag(status){
  return `<span class='tag ${switchAffects(status)?'paused':esc(status)}'>${jobLabel(status)}</span>`;
 }
+function offerStart(g){
+ const q=g.job_queues;
+ return g.jobs_paused||!!(q&&!q.enabled&&q.resumable);
+}
+function queueSummary(q){
+ if(!q)return 'Общая пауза снята.';
+ const parts=['Включено очередей — '+number(q.enabled)];
+ if(q.resumable)parts.push('можно продолжить — '+number(q.resumable));
+ if(q.blocked)parts.push('ограничено аккаунтов — '+number(q.blocked));
+ if(q.review)parts.push('нужна проверка — '+number(q.review));
+ if(q.idle)parts.push('без заданий — '+number(q.idle));
+ return parts.join(' · ');
+}
 function jobSwitch(){
  const g=state.fleet_safety;
  if(!hasJobSwitch(g))return '';
- const lock=g.held,resume=g.jobs_paused,busy=fleetBusy||jobSwitchBusy;
+ const lock=g.held,resume=offerStart(g),busy=fleetBusy||jobSwitchBusy;
  const label=lock?'Открыть проверку аккаунтов':resume?'Продолжить задания во всех аккаунтах':'Поставить все задания на паузу';
  const short=lock?'Защита':resume?'Пуск':'Пауза';
  const control=lock?'fleet-report':'fleet-jobs';
@@ -288,17 +301,26 @@ async function switchAllJobs(target){
  const current=state.fleet_safety;
  if(!hasJobSwitch(current)||current.held||jobSwitchBusy||fleetBusy)return;
  const revision=Number(target.dataset.revision),paused=target.dataset.pause==='1';
- if(revision!==current.revision||!['0','1'].includes(target.dataset.pause)||paused===current.jobs_paused){
+ const more=target.dataset.remaining==='1'&&!paused&&!current.jobs_paused&&current.job_queues?.resumable>0;
+ if(revision!==current.revision||!['0','1'].includes(target.dataset.pause)||(!more&&paused===offerStart(current))){
   drawFleet();toast('Состояние уже изменилось. Проверьте кнопку в шапке.');return;
  }
  jobSwitchBusy=true;target.disabled=true;drawFleet();
  try{
-  const data=await api('/api/safety/jobs',{method:'POST',body:{paused,revision}});
+  const body={paused,revision};
+  if(!paused&&current.job_queues)body.resume_all=true;
+  const data=await api('/api/safety/jobs',{method:'POST',body});
   if(!hasJobSwitch(data)||data.held||data.jobs_paused!==paused||data.revision<=revision||
      data.revision<(state.fleet_safety?.revision??0))throw new Error('Состояние заданий изменилось. Обновляем данные.');
   invalidateReads();
   state.fleet_safety=data;
-  toast(paused?'Все задания на паузе. Отправленный запрос может завершиться.':'Очередь включена. Личные паузы и ограничения сохранены.');
+  toast(paused?'Все задания на паузе. Отправленный запрос может завершиться.':queueSummary(data.job_queues));
+  if(!paused&&data.job_queues){
+   // Discard any dashboard request started before the write. Fetch the
+   // account cards now instead of displaying the previous 30-second snapshot.
+   dashboardRequest++;dashboardLoading=false;dashboardNextRead=0;
+   try{await sync(false);}catch{toast('Пуск подтверждён. Не удалось обновить список заданий.');}
+  }
  }catch(error){
   invalidateReads();
   toast(error.message||'Нет подтверждения от сервера. Проверяем состояние заданий.');
@@ -311,13 +333,16 @@ async function switchAllJobs(target){
 }
 function fleetPanel(){
  const g=state.fleet_safety;if(!g)return selectedLimitNotice();
- const warn=g.held||g.attention||g.jobs_paused;
+ const q=g.job_queues;
+ const warn=g.held||g.attention||g.jobs_paused||q?.resumable||q?.blocked||q?.review;
+ const alsoStart=!g.held&&!g.jobs_paused&&q?.enabled>0&&q.resumable>0;
+ const hint=g.jobs_paused?'«Пуск» продолжит все доступные задания, включая ручные паузы. Расписание и ограничения сохранятся.':queueSummary(q);
  return `<section class="guard-bar${warn?' alert':''}" aria-label="Защита аккаунтов">
  <div class="guard-lead" role="status"><strong>${g.held?'Все задания на паузе':g.jobs_paused?'Задания на паузе во всех аккаунтах':'Защита аккаунтов'}</strong>
- ${g.jobs_paused&&!g.held?'<span>«Пуск» продолжит очередь с учётом расписания и личных пауз.</span>':''}
- <span>${g.held?esc(fleetReasons[g.reason]||'Общая пауза включена'):(g.attention?'Требуют проверки · '+number(g.attention):'Автостоп включён')}</span>
+ <span>${g.held?esc(fleetReasons[g.reason]||'Общая пауза включена'):q?esc(hint):g.jobs_paused?'Общая очередь остановлена.':g.attention?'Требуют проверки · '+number(g.attention):'Автостоп включён'}</span>
  ${g.delete_at?`<b>№${number(g.deadline_slot)} · риск удаления ${esc(dashboardDate(g.delete_at))} МСК</b>`:''}</div>
- <div class="guard-actions">${button('fleet-report',g.held?'Проверить аккаунты':'Журнал','light small',fleetBusy?'disabled':'','lock')}
+ <div class="guard-actions">${alsoStart?button('fleet-jobs','Продолжить остальные','light small','data-remaining="1" data-pause="0" data-revision="'+g.revision+'" '+(jobSwitchBusy||fleetBusy?'disabled':''),'play'):''}
+ ${button('fleet-report',g.held?'Проверить аккаунты':'Журнал','light small',fleetBusy?'disabled':'','lock')}
  ${!g.held&&!hasJobSwitch(g)?button('fleet-pause',fleetBusy?'Останавливаем…':'Пауза для всех','guard-stop small',fleetBusy?'disabled':'','pause'):''}</div></section>`+selectedLimitNotice();
 }
 function drawFleet(){
@@ -347,7 +372,7 @@ async function fleetReport(){
  const report=await api('/api/safety',{cache:'no-store'});
  if(!Array.isArray(report.accounts)||!Array.isArray(report.events)||!Number.isInteger(report.revision))throw new Error('Сводка пока недоступна. Обновите страницу.');
  if(state.fleet_safety?.revision>report.revision)return;
- state.fleet_safety={...state.fleet_safety,held:report.held,reason:report.reason,revision:report.revision,jobs_paused:report.jobs_paused};
+ state.fleet_safety={...state.fleet_safety,held:report.held,reason:report.reason,revision:report.revision,jobs_paused:report.jobs_paused,job_queues:report.job_queues};
  drawFleet();
  const rows=[...report.accounts].sort((a,b)=>(a.delete_at||Infinity)-(b.delete_at||Infinity)||Number(a.status==='active')-Number(b.status==='active')||a.slot-b.slot);
  const stamp=Date.now()/1000;
@@ -482,15 +507,17 @@ function dashboardChart(rows=[]){
 function dashboardAccountCard(row){
  if(switchAffects(row.status))row={...row,status:'paused'};
  const s=row.stats||{},v=row.view_budget||{},d=row.discovery||{},a=row.account||{},phoneSupported=state.dashboard_version===2;
- const waits={fleet:'Общая пауза',manual:'Ручная пауза',account:'Ограничение аккаунта',daily_limit:'Суточный лимит',view_limit:'Суточный лимит просмотров',reaction_limit:'Лимит реакций',flood_wait:'Ожидание Telegram',schedule:'Вне рабочего расписания',discovery_budget:'Бюджет поиска',uncertain:'Неподтверждённое действие'};
+ const waits={storage_error:'Сбой сохранения',storage:'Ожидание хранилища',work_schedule:'Вне расписания',uncertain_view:'Результат не подтверждён',fleet:'Пауза после защитной остановки',manual:'Ручная пауза',account:'Ограничение аккаунта',daily_limit:'Суточный лимит',view_limit:'Суточный лимит просмотров',reaction_limit:'Лимит реакций',flood_wait:'Ожидание Telegram',schedule:'Вне рабочего расписания',discovery_budget:'Бюджет поиска',uncertain:'Неподтверждённое действие'};
  const compact={running:'Работает',queued:'В очереди',waiting:'Ожидание',paused:'Пауза',restricted:'Ограничен',idle:'Простой'};
  const messages=[];
  if(row.safety?.blocked)messages.push(row.safety.message||'Действия аккаунта приостановлены.');
+ const reason=row.safety?.blocked?'Нужна проверка аккаунта':jobsPaused()?'Общая пауза':waits[row.waits?.[0]?.pause_reason];
  if(row.cooldown_until>(dashboardData?.as_of||0))messages.push('FLOOD_WAIT · до '+limitTime(row.cooldown_until)+'. Другие паузы сохраняются.');
  if(row.schedule?.allowed===false)messages.push('Вне расписания. Следующий запуск: '+dashboardDate(row.schedule.next_open_at)+'.');
  if(d.next_available_at)messages.push('Бюджет поиска восстановится после '+dashboardDate(d.next_available_at)+'.');
  return `<article class='card dashboard-account'><div class='dashboard-account-heading'><div><h3><span title='${esc(a.name||'Аккаунт')}'>${esc(a.name||'Аккаунт')}</span><small>№${number(row.slot)}</small></h3><p>${a.username?'@'+esc(a.username):'Без юзернейма'}</p><p class='dashboard-phone' title='Номер телефона аккаунта'>${a.phone?esc(a.phone):phoneSupported?'Телефон не загружен':'Телефон: после обновления'}</p></div><span class='tag ${['running','queued','waiting','paused'].includes(row.status)?row.status:row.status==='restricted'?'failed':'done'}' title='${esc(dashboardStatuses[row.status]||'Нет данных')}'>${esc(compact[row.status]||dashboardStatuses[row.status]||'Нет данных')}</span></div>
  <dl class='dashboard-account-stats' aria-label='Статистика аккаунта'><div><dt>Историй</dt><dd>${number(s.views)}</dd></div><div><dt>Авторов</dt><dd>${number(s.authors)}</dd></div><div><dt>Реакций</dt><dd>${number(s.reactions)}</dd></div><div><dt title='Историй без подтверждения' aria-label='Историй без подтверждения'>Без подтв.</dt><dd>${number(s.unconfirmed_stories)}</dd></div></dl>${dashboardQueue(row.tasks)}
+ ${reason&&['paused','restricted'].includes(row.status)?`<p class="dashboard-account-note">${esc(reason)}</p>`:''}
  ${limitSummary(row,dashboardData?.as_of||Date.now()/1000,true)}
  <div class='dashboard-card-footer'><details data-keep='dashboard-account-${number(row.slot)}'><summary>Лимиты и ожидание</summary>${messages.length?`<p class='dashboard-account-note'>${messages.map(esc).join('<br>')}</p>`:''}${limitDetails(row)}<p>Периоды скользящие. Сброс статистики в полночь не сбрасывает лимиты.</p><p>Просмотры за 24 ч · подтверждено ${number(v.confirmed)}, без подтверждения ${number(v.unconfirmed)}.${v.next_available_at?' Следующее место освободится после '+esc(dashboardDate(v.next_available_at))+' МСК.':''}</p><p>Автореакции ${row.safety?.reactions_enabled?'включены':'выключены'}.</p>${(row.waits||[]).map(w=>`<p>${esc(waits[w.pause_reason]||'Ожидание задания')}: ${number(w.steps)} этапов${w.next_run?', продолжение после '+esc(dashboardDate(w.next_run)):''}.</p>`).join('')}<p class='muted'>${phoneSupported?'Если номер ещё не загружен, откройте профиль аккаунта и нажмите «Обновить из Telegram».':'Номер телефона появится после обновления серверного модуля.'}</p></details>${button('dashboard-account','Открыть','light small',`data-slot='${number(row.slot)}' aria-label='Открыть статистику аккаунта ${number(row.slot)}'`)}</div></article>`;
 }

@@ -14,6 +14,137 @@ from test_app import setup, login
 SWITCH = '/api/safety/jobs'
 
 
+def test_start_all_recovers_paused_files_even_when_global_gate_is_already_open(setup):
+    from app.chat_files import parse_chat_file
+    from app.masslook_tasks import create_task, list_tasks
+    client, root, *_ = setup
+    slots = client.app.state.hub.databases
+    raw = b'@sample_group_one\n@sample_group_two\n'
+    parsed = parse_chat_file(raw, 'groups.txt')
+    deadline = now() + 1200
+    for n, db in slots.items():
+        add_account(db, 80000 + n)
+        create_task(db, parsed, raw, name='Synthetic', filename='groups.txt', mode='members',
+                    max_users=10, delay=20, request_id='synthetic_request')
+        reason = 'account' if n > 26 else 'storage_error' if n > 15 else 'fleet'
+        db.execute("UPDATE masslook_tasks SET status='paused'")
+        db.execute("UPDATE jobs SET status='paused',pause_reason=?,retries=4,checked=17", (reason,))
+        if n > 26:
+            db.execute("INSERT INTO account_safety(account_id,status) VALUES(?,'restricted')", (str(80000+n),))
+    slots[2].execute("UPDATE jobs SET pause_reason='manual',next_run=?", (deadline + 100,))
+    slots[2].execute("INSERT INTO runtime VALUES('telegram_wait_until',?)", (deadline,))
+    slots[3].execute("INSERT INTO runtime VALUES('telegram_wait_until',?)", (deadline,))
+    login(client)
+    client.headers['X-Story-Account'] = '29'
+    before = client.get('/api/state').json()['fleet_safety']
+    assert not before['jobs_paused']
+    assert before['job_queues']['enabled'] == 0 and before['job_queues']['resumable'] == 26
+    start = dict(paused=False, resume_all=True, revision=before['revision'])
+    assert client.post(SWITCH, json=dict(start, resume_all=1)).status_code == 422
+    assert client.post(SWITCH, json=dict(start, paused=True)).status_code == 409
+    assert client.post(SWITCH, json=start, headers={'X-CSRF-Token':'bad'}).status_code == 403
+    result = client.post(SWITCH, json=start).json()
+    assert result['job_queues'] == dict(enabled=26, blocked=4, idle=0, review=0, resumable=0)
+    assert result['revision'] == before['revision'] + 1 and not result['jobs_paused']
+    for n, db in slots.items():
+        wanted = 'paused' if n > 26 else 'waiting' if n in (2,3) else 'queued'
+        assert db.one("SELECT COUNT(*) n FROM jobs WHERE status=? AND checked=17", (wanted,))['n'] == 2
+        assert list_tasks(db)[0]['status'] == wanted
+        if n in (2,3):
+            assert db.one("SELECT MIN(next_run) n FROM jobs")['n'] == deadline + (100 if n == 2 else 0)
+            assert db.claim() is None
+        if n > 26:
+            assert db.claim() is None
+    stopped = client.post(SWITCH, json=dict(paused=True, revision=result['revision'])).json()
+    assert all(db.claim() is None for db in slots.values())
+    assert client.post(SWITCH, json=start).status_code == 409
+    assert fleet_safety.workers_stopped(root)
+    assert client.post(SWITCH, json=dict(start, revision=stopped['revision'])).is_success
+    assert root.claim() and not slots[29].claim()
+
+
+def test_start_all_excludes_unknown_effects_terminal_hidden_and_protected_jobs(setup):
+    client, db, *_ = setup
+    add_account(db, 80001)
+    jobs = []
+    for kind, status, reason, payload in (
+        ('masslook','paused','manual',{'uncertain':{'story_ids':[1]}}),
+        ('channel_posts','paused','storage_error',{'sending':{'id':1}}),
+        ('view','paused','account',{}), ('scan','paused','manual',{}),
+        ('view','paused','fleet',{}), ('masslook','paused','discovery_settings',{}),
+        ('scan','failed','storage_error',{}), ('view','cancelled','manual',{}),
+        ('scan','done','manual',{})):
+        key = db.create_job(kind, payload)
+        db.update_job(key, status=status, pause_reason=reason)
+        jobs.append(key)
+    db.execute('UPDATE jobs SET hidden=1 WHERE id=?', (jobs[3],))
+    db.execute("""INSERT INTO reaction_tasks(account_id,user_id,story_id,job_id,status,expires,message,updated_at)
+                  VALUES('80001','2',1,?,'sending',0,'',?)""", (jobs[4],now()))
+    before = [db.job(k) for k in jobs]
+    eligible = db.create_job('scan', {'cursor':22})
+    db.update_job(eligible, status='paused', pause_reason='manual')
+    login(client)
+    start = dict(paused=False, resume_all=True, revision=0)
+    result = client.post(SWITCH, json=start).json()
+    assert result['job_queues']['review'] == 1
+    assert db.claim() == eligible and db.job(eligible)['payload']['cursor'] == 22
+    assert [db.job(k) for k in jobs] == before
+    db.update_job(eligible, status='paused', pause_reason='manual')
+    assert client.post(SWITCH, json=start).status_code == 409
+    lock = fleet_safety.change(db)
+    assert client.post(SWITCH, json=dict(start, revision=lock['revision'])).status_code == 409
+    assert db.job(eligible)['status'] == 'paused' and fleet_safety.held(db)
+
+
+def test_start_all_requires_a_stable_store_and_saves_before_ack(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+    from app.snapshot import SnapshotError
+    from test_app import FakeGateway
+    from test_snapshot import config
+
+    class Store:
+        ready = healthy = True
+        restore_generation = 1
+        mode = 'ok'
+
+        def changed(self):
+            pass
+
+        async def flush(self):
+            if self.mode == 'fail':
+                raise SnapshotError('Synthetic storage failure')
+            if self.mode == 'restore':
+                self.restore_generation += 1
+            if self.mode == 'observe':
+                saved.append(root.job(job)['status'])
+
+    store = Store()
+    monkeypatch.setattr('app.main.SnapshotStore', lambda db, cfg: store)
+    cfg = config(tmp_path)
+    app = create_app(cfg, gateway_factory=FakeGateway, run_worker=False)
+    root = app.state.db
+    add_account(root, 80001)
+    job = root.create_job('scan', {})
+    root.update_job(job, status='paused', pause_reason='storage_error')
+    client = TestClient(app, base_url='https://testserver')
+    auth = client.post('/api/auth/login', json={'password': cfg.admin_password})
+    client.headers['X-CSRF-Token'] = auth.json()['csrf']
+    start = dict(paused=False, resume_all=True, revision=0)
+    for mode in ('fail','restore','unhealthy'):
+        store.mode = mode
+        store.healthy = mode != 'unhealthy'
+        assert client.post(SWITCH, json=start).status_code == 503
+        assert root.job(job)['status'] == 'paused'
+        assert fleet_safety.status(root)['revision'] == 0
+    store.healthy = True
+    store.mode = 'observe'
+    saved = []
+    assert client.post(SWITCH, json=start).is_success
+    assert saved == ['paused','queued']
+    client.close()
+
+
 def test_one_switch_controls_all_slots_without_editing_individual_jobs(setup):
     client, root, *_ = setup
     slots = client.app.state.hub.databases

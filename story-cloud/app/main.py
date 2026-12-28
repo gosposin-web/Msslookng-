@@ -153,6 +153,7 @@ class JobsPauseInput(BaseModel):
     model_config = {'extra': 'forbid'}
     paused: bool = Field(strict=True)
     revision: int = Field(strict=True, ge=0)
+    resume_all: bool = Field(default=False, strict=True)
 
 
 class SwitchInput(BaseModel):
@@ -426,8 +427,19 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
 
     @app.post('/api/safety/jobs')
     async def set_all_jobs(body: JobsPauseInput,login=Depends(authenticated)):
+        if body.resume_all and storage:
+            generation = storage.restore_generation
+            if not storage.healthy:
+                raise HTTPException(503,'Хранилище ещё не готово. Задания не запущены.')
+            try:
+                await storage.flush()
+            except SnapshotError as exc:
+                raise HTTPException(503,str(exc)) from None
+            if not storage.healthy or storage.restore_generation != generation:
+                raise HTTPException(503,'Идёт восстановление данных. Задания не запущены.')
         try:
-            return fleet_safety.set_jobs_paused(hub.databases[1], paused=body.paused, revision=body.revision)
+            return fleet_safety.set_jobs_paused(hub.databases[1], paused=body.paused,
+                                                revision=body.revision, resume_all=body.resume_all)
         except ValueError as exc:
             raise HTTPException(409,str(exc)) from None
 

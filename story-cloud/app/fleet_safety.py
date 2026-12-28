@@ -34,8 +34,7 @@ def install(db):
         c.execute('''CREATE TABLE IF NOT EXISTS fleet_guard (
             id INTEGER PRIMARY KEY CHECK(id=1), held INTEGER NOT NULL, reason TEXT NOT NULL,
             changed_at INTEGER NOT NULL, revision INTEGER NOT NULL)''')
-        # This switch gates the scheduler only. Never undo a safety hold, reset
-        # a deadline, or bulk-edit jobs to implement a reversible pause.
+        # A global stop must not overwrite individual reasons or deadlines.
         if not any(row[1] == 'jobs_paused' for row in c.execute('PRAGMA table_info(fleet_guard)')):
             c.execute('ALTER TABLE fleet_guard ADD COLUMN jobs_paused INTEGER NOT NULL DEFAULT 0 CHECK(jobs_paused IN (0,1))')
         c.execute('''CREATE TABLE IF NOT EXISTS fleet_events (
@@ -127,18 +126,61 @@ def workers_stopped(db):
                 db.one('SELECT held OR jobs_paused AS stopped FROM fleet_guard WHERE id=1')['stopped'])
 
 
-def set_jobs_paused(db, *, paused, revision):
-    """Set a desired state, never toggle on retry or release a newer pause."""
+# Shared by the button and the explicit owner command. Do not retry unknown
+# effects, archived tasks or failed steps. Current safety holds always win.
+_RESUMABLE = """
+    j.hidden=0 AND j.status='paused'
+    AND j.pause_reason IN ('manual','fleet','storage','storage_error')
+    AND json_type(j.payload,'$.uncertain') IS NULL
+    AND json_type(j.payload,'$.sending') IS NULL
+    AND j.id NOT IN (SELECT job_id FROM reaction_tasks WHERE status='sending')
+    AND NOT EXISTS (SELECT 1 FROM masslook_task_jobs m
+        JOIN masslook_tasks t ON t.id=m.task_id WHERE m.job_id=j.id
+        AND (t.hidden<>0 OR t.status NOT IN ('active','paused')))
+"""
+
+
+def _resume_queues(c, stamp):
+    """Run inside the switch transaction, only after an explicit Start all."""
+    for slot in _slots():
+        with _slot(c, slot):
+            account = c.execute("""SELECT COALESCE(s.status,'active') AS state,
+                COALESCE((SELECT value FROM runtime WHERE key='telegram_wait_until'),0) AS deadline
+                FROM account a LEFT JOIN account_safety s ON s.account_id=a.user_id WHERE a.id=1""").fetchone()
+            if not account or account['state'] != 'active':
+                continue
+            deadline = account['deadline']
+            changed = c.execute(f"""UPDATE jobs AS j SET
+                status=CASE WHEN MAX(next_run,?)>? THEN 'waiting' ELSE 'queued' END,
+                next_run=MAX(next_run,?), pause_reason='', retries=0, updated_at=?,
+                message=CASE WHEN MAX(next_run,?)>? THEN 'Ждём разрешённого времени запуска.'
+                             ELSE 'Задание возвращено в очередь.' END
+                WHERE {_RESUMABLE}""", (deadline, stamp, deadline, stamp, deadline, stamp)).rowcount
+            if changed:
+                # The dashboard reads both the file and its individual steps.
+                c.execute("""UPDATE masslook_tasks SET status='active',updated_at=?
+                    WHERE hidden=0 AND status='paused' AND id IN (
+                        SELECT m.task_id FROM masslook_task_jobs m JOIN jobs j ON j.id=m.job_id
+                        WHERE j.hidden=0 AND j.status IN ('queued','waiting','running'))""", (stamp,))
+
+
+def set_jobs_paused(db, *, paused, revision, resume_all=False):
+    """Old clients only change the gate. Explicit Start all also resumes queues."""
     with db.connect() as c:
         c.execute('BEGIN IMMEDIATE')
         row = c.execute('SELECT held,jobs_paused,revision FROM fleet_guard WHERE id=1').fetchone()
         if row['held']:
             raise ValueError('Сработала защита. Проверьте аккаунты в разделе «Обзор».')
-        if bool(row['jobs_paused']) != paused:
+        if paused and resume_all:
+            raise ValueError('Нельзя одновременно приостановить и запустить задания.')
+        if resume_all or bool(row['jobs_paused']) != paused:
             if revision != row['revision']:
                 raise ValueError('Состояние изменилось. Проверьте положение кнопки и повторите действие.')
+            stamp = now()
+            if resume_all:
+                _resume_queues(c, stamp)
             c.execute('UPDATE fleet_guard SET jobs_paused=? WHERE id=1', (int(paused),))
-            _event(c, now(), 0, 'jobs_paused' if paused else 'jobs_resumed')
+            _event(c, stamp, 0, 'jobs_paused' if paused else 'jobs_resumed')
     return status(db)
 
 
@@ -179,14 +221,28 @@ def report(db, *, history=True):
         result['held'] = bool(result['held'])
         result['jobs_paused'] = bool(result['jobs_paused'])
         result['accounts'] = []
+        queues = dict(enabled=0, resumable=0, blocked=0, review=0, idle=0)
+        result['job_queues'] = queues
         for slot in _slots():
             with _slot(c, slot):
-                row = c.execute("""SELECT COALESCE(s.status,'active') status,COALESCE(s.code,'') code,
+                row = c.execute(f"""SELECT COALESCE(s.status,'active') status,COALESCE(s.code,'') code,
                     COALESCE(s.checked_at,0) checked_at, COALESCE(s.delete_at,0) delete_at,
-                    COALESCE((SELECT value FROM runtime WHERE key='telegram_wait_until'),0) cooldown_until
+                    COALESCE((SELECT value FROM runtime WHERE key='telegram_wait_until'),0) cooldown_until,
+                    EXISTS(SELECT 1 FROM jobs WHERE hidden=0 AND status IN ('queued','running','waiting')) enabled,
+                    EXISTS(SELECT 1 FROM jobs WHERE hidden=0 AND status='paused') stopped,
+                    EXISTS(SELECT 1 FROM jobs j WHERE {_RESUMABLE}) resumable
                     FROM account a LEFT JOIN account_safety s ON a.user_id=s.account_id WHERE a.id=1""").fetchone()
                 if row:
-                    result['accounts'].append(dict(row) | {'slot':slot})
+                    info = dict(row)
+                    enabled, stopped, resumable = (info.pop(k) for k in ('enabled','stopped','resumable'))
+                    if info['status'] != 'active':
+                        queues['blocked'] += 1
+                    else:
+                        queues['enabled'] += enabled
+                        queues['resumable'] += resumable
+                        queues['review'] += int(stopped and not resumable)
+                        queues['idle'] += int(not enabled and not stopped)
+                    result['accounts'].append(info | {'slot':slot})
         if not history:
             return result
         result['events'] = [dict(r) for r in c.execute(

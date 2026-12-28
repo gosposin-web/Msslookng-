@@ -1636,6 +1636,67 @@ test('A slow import reports its own account step, hides the bar on failure and n
  assert.equal(vm.runInContext('accountWrites',h.context),0);
 });
 
+test('Start all is offered with an open gate and refreshes the paused account cards immediately',async()=>{
+ let guard={held:false,jobs_paused:false,revision:7,attention:4,
+  job_queues:{enabled:0,resumable:26,blocked:4,review:0,idle:0}};
+ let reads=0;
+ const writes=[];
+ const h=await harness((p,_,o)=>{
+  if(p==='/api/state')return json(optimizedState({dashboard_version:1,fleet_safety:guard}));
+  if(p.startsWith('/api/dashboard?')){
+   reads++;
+   const d=dashboardFixture();
+   const active=guard.job_queues.enabled>0;
+   Object.assign(d.accounts[0],{status:active?'queued':'paused',tasks:active?{queued:1}:{paused:1},
+    waits:active?[]:[{pause_reason:'storage_error',steps:1}]});
+   return json(d);
+  }
+  if(p==='/api/safety/jobs'){
+   const action=JSON.parse(o.body);writes.push(action);
+   guard={...guard,jobs_paused:action.paused,revision:guard.revision+1,
+    job_queues:{...guard.job_queues,enabled:26,resumable:0}};
+   return json(guard);
+  }
+  return normal(p);
+ });
+ const html=()=>h.elements['#app'].innerHTML;
+ assert.match(html(),/job-switch resume/);
+ assert.match(html(),/Сбой сохранения/);
+ const initial=reads;
+ await h.clickAction('fleet-jobs',{revision:'7',pause:'0'});
+ assert.equal(reads,initial+1);
+ assert.match(html(),/job-switch pause/);
+ assert.doesNotMatch(html(),/Сбой сохранения/);
+ assert.match(h.elements['#toast'].textContent,/Включено очередей — 26.*ограничено аккаунтов — 4/);
+ await h.clickAction('fleet-jobs',{revision:'8',pause:'1'});
+ assert.match(html(),/job-switch resume/);
+ assert.match(html(),/включая ручные паузы/);
+ await h.clickAction('fleet-jobs',{revision:'9',pause:'0'});
+ assert.deepEqual(writes,[{paused:false,revision:7,resume_all:true},
+  {paused:true,revision:8},{paused:false,revision:9,resume_all:true}]);
+ assert.ok(!h.requests.some(r=>r.path.includes('/control')||r.path.includes('/review')||r.path.includes('/recovery/')));
+});
+
+test('Mixed accounts can start remaining queues without pausing working accounts',async()=>{
+ let guard={held:false,jobs_paused:false,revision:12,attention:0,
+  job_queues:{enabled:1,resumable:2,blocked:0,review:0,idle:1}};
+ const writes=[];
+ const h=await harness((p,_,o)=>{
+  if(p==='/api/state')return json(optimizedState({fleet_safety:guard}));
+  if(p==='/api/safety/jobs'){
+   writes.push(JSON.parse(o.body));
+   guard={...guard,revision:13,job_queues:{...guard.job_queues,enabled:3,resumable:0}};
+   return json(guard);
+  }
+  return normal(p);
+ });
+ assert.match(h.elements['#app'].innerHTML,/job-switch pause/);
+ assert.match(h.elements['#app'].innerHTML,/Продолжить остальные/);
+ await h.clickAction('fleet-jobs',{revision:'12',pause:'0',remaining:'1'});
+ assert.deepEqual(writes,[{paused:false,revision:12,resume_all:true}]);
+ assert.doesNotMatch(h.elements['#app'].innerHTML,/Продолжить остальные/);
+});
+
 test('Sticky switch pauses and continues the entire scheduler with one request per press',async()=>{
  let guard={held:false,jobs_paused:false,revision:0,attention:0};
  const writes=[];
