@@ -1880,3 +1880,27 @@ test('Fifty slots keep the last profile separate from background jobs and report
  await h.changeField('account-picker','1');
  assert.doesNotMatch(account(),/Фоновые задания здесь/);
 });
+
+test('All fifty account slots can open background job pages when the backend enables them',async()=>{
+ for(const queueSlots of [50,undefined]){
+  const accounts=[1,31,50].map(slot=>({slot,user_id:String(90000+slot),name:'Owner '+slot,
+   username:'owner_'+slot,created_at:1,profile_loaded:true}));
+  const h=await harness((path,count,options)=>{
+   const slot=Number(options?.headers?.['X-Story-Account']||1);
+   if(path==='/api/state')return json(zavodTwoState(slot,{max_accounts:50,queue_slots:queueSlots,
+    account:accounts.find(account=>account.slot===slot),accounts}));
+   if(path==='/api/account/profile')return json({account:accounts.find(account=>account.slot===slot)});
+   return zavodTwoResponder(path,count,options);
+  });
+  for(const slot of [31,50]){
+   await h.clickAction('go-account');
+   await h.changeField('account-picker',String(slot));
+   assert.equal(vm.runInContext('accountSlot',h.context),slot);
+   assert.doesNotMatch(h.elements['#app'].innerHTML,/Управление профилем\. Фоновые задания/);
+   await h.clickAction('go-jobs');
+   assert.equal(vm.runInContext('page',h.context),'jobs');
+   await h.clickAction('go-sources');
+   assert.equal(vm.runInContext('page',h.context),'sources');
+  }
+ }
+});

@@ -311,14 +311,6 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 login=authenticated(request)
             except HTTPException as exc:
                 return JSONResponse({'detail':exc.detail},status_code=exc.status_code)
-        if login and db.slot > QUEUE_SLOTS and request.method=='POST':
-            path=request.url.path
-            if (path.startswith(('/api/sources','/api/source-imports/','/api/jobs/','/api/masslook/',
-                                 '/api/people','/api/account/safety/'))
-                    or path in ('/api/account/recovery/appeal','/api/account/recovery/watch',
-                                '/api/account/discovery','/api/account/work-schedule')):
-                return JSONResponse({'detail':'Этот слот предназначен для управления профилем без фоновых заданий.',
-                                     'code':'MANAGEMENT_ONLY'},status_code=409)
         if login and request.method=='POST' and fleet_safety.blocked_path(request.url.path) and fleet_safety.held(db):
             return JSONResponse({'detail':fleet_safety.MESSAGE,'code':'FLEET_HELD'},status_code=409)
         with operations.track(request,db.slot,login):
@@ -897,8 +889,6 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
 
     @app.post('/api/account/channels')
     async def channel_create(body: ChannelInput,login=Depends(authenticated)):
-        if db.slot > QUEUE_SLOTS and body.post_links:
-            raise HTTPException(409,'В этом слоте недоступен фоновый перенос публикаций.')
         need_account()
         if gateway.lock.locked():
             raise HTTPException(409,'Аккаунт занят. Приостановите задание или дождитесь окончания действия.')

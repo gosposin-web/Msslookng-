@@ -34,9 +34,9 @@ def test_legacy_account_and_audience_stay_in_slot_one(tmp_path):
         assert other.one('SELECT COUNT(*) n FROM jobs')['n'] == 0
 
 
-def test_thirty_workspaces_allow_identical_target_and_source_ids(tmp_path):
+def test_fifty_workspaces_allow_identical_target_and_source_ids(tmp_path):
     path = tmp_path / 'state.sqlite3'
-    for slot in range(1, 31):
+    for slot in range(1, 51):
         db = AccountDB(path, slot)
         add_account(db, 90000 + slot)
         db.execute('INSERT INTO sources VALUES(?,?,?,?,?,?)',
@@ -44,7 +44,7 @@ def test_thirty_workspaces_allow_identical_target_and_source_ids(tmp_path):
         db.execute('INSERT INTO people(user_id,name,username,peer,created_at) VALUES(?,?,?,?,?)',
                    ('12345', 'Person ' + str(slot), 'test_person', b'synthetic-peer', now()))
         db.execute('INSERT INTO source_people VALUES(?,?)', ('same-source-id', '12345'))
-    for slot in range(1, 31):
+    for slot in range(1, 51):
         db = AccountDB(path, slot)
         assert db.account()['user_id'] == str(90000 + slot)
         assert db.one('SELECT * FROM sources')['max_users'] == slot
@@ -89,10 +89,10 @@ def test_identifiers_are_scoped_without_changing_literals_or_parameters(tmp_path
         "SELECT 'people and jobs', account_2_people.user_id FROM account_2_people")
 
 
-def test_backup_preserves_all_thirty_accounts(tmp_path):
+def test_backup_preserves_all_fifty_accounts(tmp_path):
     path, backup = tmp_path / 'state.sqlite3', tmp_path / 'backup.sqlite3'
     root = AccountDB(path)
-    for slot in range(1, 31):
+    for slot in range(1, 51):
         add_account(AccountDB(path, slot), 90000 + slot)
     target = sqlite3.connect(backup)
     try:
@@ -102,7 +102,8 @@ def test_backup_preserves_all_thirty_accounts(tmp_path):
         target.close()
     restored = AccountDB(backup)
     assert restored.account()['user_id'] == '90001'
-    assert AccountDB(backup, 30).account()['user_id'] == '90030'
+    for slot in range(1, 51):
+        assert AccountDB(backup, slot).account()['user_id'] == str(90000 + slot)
 
 
 def test_legacy_restore_recreates_other_namespaces(tmp_path):
@@ -128,10 +129,10 @@ def test_invalid_slots_are_rejected(value):
         account_slot(value)
 
 
-def test_cached_sql_keeps_all_thirty_scopes_distinct_and_never_accepts_boolean_slot():
+def test_cached_sql_keeps_all_fifty_scopes_distinct_and_never_accepts_boolean_slot():
     sql="SELECT 'people' AS literal,people.user_id FROM people WHERE user_id=?"
     for _ in range(3):
-        for slot in range(2,31):
+        for slot in range(2,51):
             result=scoped_sql(sql,slot)
             assert result==f"SELECT 'people' AS literal,account_{slot}_people.user_id FROM account_{slot}_people WHERE user_id=?"
     scoped_sql(sql,1)
@@ -270,7 +271,7 @@ async def test_concurrent_contexts_remain_separate(tmp_path):
             return proxy.slot
         finally:
             hub.reset(token)
-    assert await asyncio.gather(*(request(slot) for slot in range(1, 31))) == list(range(1,31))
+    assert await asyncio.gather(*(request(slot) for slot in range(1, 51))) == list(range(1,51))
     assert proxy.slot == 1
     await hub.close()
     assert all(gateway.closed for gateway in hub.gateways.values())
@@ -312,7 +313,7 @@ async def test_existing_hub_adds_new_profile_schemas_only_on_demand(tmp_path):
     path = tmp_path/'sparse.db'
     hub = AccountHub(path, None, Gateway, Worker)
     try:
-        assert len(hub.databases) == 50 and len(hub.workers) == 30
+        assert len(hub.databases) == 50 and len(hub.workers) == 50
         assert not hub.public_accounts()
         with hub.databases[1].connect() as c:
             assert existing_slots(c) == tuple(range(1,31))

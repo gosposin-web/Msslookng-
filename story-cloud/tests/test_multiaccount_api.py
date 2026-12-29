@@ -20,7 +20,7 @@ def test_account_header_scopes_state_sources_and_jobs(setup):
     second = client.post('/api/sources', json={'ref':'@group_two'}).json()['id']
     state = client.get('/api/state').json()
     assert state['account']['user_id'] == '90002'
-    assert state['active_account'] == 2 and state['max_accounts'] == 50 and state['queue_slots'] == 30 and state['module_version'] == 2
+    assert state['active_account'] == 2 and state['max_accounts'] == 50 and state['queue_slots'] == 50 and state['module_version'] == 2
     assert {a['slot'] for a in state['accounts']} == {1,2}
     assert {r['id'] for r in state['sources']} == {second}
     assert client.delete('/api/sources/'+first).status_code == 200
@@ -126,31 +126,42 @@ def test_queue_pause_names_the_head_job_and_resume_keeps_telegram_deadline(setup
     assert db.claim() is None
 
 
-def test_management_slot_fifty_stays_out_of_background_queues(setup):
+@pytest.mark.parametrize('slot', [31, 50])
+def test_high_slots_support_background_jobs_and_keep_account_data_separate(setup, slot):
     client, db, _, _, config = setup
     hub = client.app.state.hub
-    headers = {'X-Story-Account':'50'}
+    headers = {'X-Story-Account':str(slot)}
     assert client.get('/api/state',headers=headers).status_code == 401
-    assert not hub.databases[50].provisioned
+    assert not hub.databases[slot].provisioned
     login(client)
     connected(db, config, 90001)
     assert client.get('/api/dashboard/tasks',headers=headers).json()['tasks'] == []
-    assert client.get('/api/dashboard',headers=headers).json()['active_account'] == 50
-    assert not hub.databases[50].provisioned
+    assert client.get('/api/dashboard',headers=headers).json()['active_account'] == slot
+    assert not hub.databases[slot].provisioned
     state = client.get('/api/state',headers=headers).json()
-    assert state['account'] is None and state['active_account'] == 50
-    assert not hub.databases[50].provisioned
-    assert not hub.databases[31].provisioned
-    connected(hub.databases[50], config, 90050)
-    assert client.get('/api/state',headers=headers).json()['account']['user_id']=='90050'
-    assert [a['slot'] for a in client.get('/api/dashboard').json()['accounts']] == [1,50]
-    for path in ('/api/masslook/tasks','/api/people/import','/api/jobs/view','/api/sources/import'):
-        response = client.post(path, headers=headers)
-        assert response.status_code == 409 and response.json()['code'] == 'MANAGEMENT_ONLY'
-    high=hub.databases[50]
-    jid=high.create_job('scan',{})
+    assert state['account'] is None and state['active_account'] == slot
+    assert state['max_accounts'] == state['queue_slots'] == 50
+    assert client.get('/api/accounts').json()['queue_slots'] == 50
+    assert not hub.databases[slot].provisioned
+    high=hub.databases[slot]
+    connected(high, config, 90000+slot)
+    assert client.get('/api/state',headers=headers).json()['account']['user_id']==str(90000+slot)
+    assert [a['slot'] for a in client.get('/api/dashboard').json()['accounts']] == [1,slot]
+    response=client.post('/api/masslook/tasks',headers=headers,data={'name':'High slot task','request_id':'high-slot-task-request'},
+                         files={'file':('groups.txt',b'@sample_group','text/plain')})
+    assert response.status_code == 200,response.text
+    task_id=response.json()['id']
+    assert client.get('/api/masslook/tasks/'+task_id).status_code == 404
+    jid=high.one('SELECT id FROM jobs')['id']
+    deadline=now()+600
+    high.execute("INSERT INTO runtime VALUES('telegram_wait_until',?)",(deadline,))
     high.update_job(jid,status='paused',pause_reason='manual')
     assert client.post('/api/safety/jobs',json={'paused':False,'resume_all':True,'revision':0}).is_success
-    assert high.job(jid)['status']=='paused' and high.claim() is None
+    assert high.job(jid)['status']=='waiting' and high.claim() is None
+    assert high.one("SELECT value FROM runtime WHERE key='telegram_wait_until'")['value']==deadline
+    high.execute('DELETE FROM runtime')
+    high.update_job(jid,next_run=0)
+    assert high.claim() == jid
+    assert db.one('SELECT COUNT(*) n FROM jobs')['n'] == 0
     assert client.delete('/api/account',headers=headers).is_success
     assert db.account()['user_id']=='90001'
