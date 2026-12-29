@@ -44,7 +44,7 @@ def test_start_all_recovers_paused_files_even_when_global_gate_is_already_open(s
     assert client.post(SWITCH, json=dict(start, paused=True)).status_code == 409
     assert client.post(SWITCH, json=start, headers={'X-CSRF-Token':'bad'}).status_code == 403
     result = client.post(SWITCH, json=start).json()
-    assert result['job_queues'] == dict(enabled=26, blocked=4, idle=0, review=0, resumable=0)
+    assert result['job_queues'] == dict(enabled=26, blocked=24, idle=0, review=0, resumable=0)
     assert result['revision'] == before['revision'] + 1 and not result['jobs_paused']
     for n, db in slots.items():
         wanted = 'paused' if n > 26 else 'waiting' if n in (2,3) else 'queued'

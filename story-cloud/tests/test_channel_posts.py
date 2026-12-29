@@ -112,6 +112,24 @@ async def test_invalid_post_list_never_creates_a_channel(setup):
     assert gateway.creates == 0
 
 
+def test_last_slot_can_queue_channel_posts_in_its_own_workspace(setup):
+    client, root, _, _, config = setup
+    hub=client.app.state.hub
+    db=hub.databases[50]
+    account(db, config)
+    gateway=ChannelGateway(db)
+    for name in ('check_channel_username','create_channel','channel_username','pin_channel'):
+        setattr(hub.gateways[50], name, getattr(gateway, name))
+    login(client)
+    result=client.post('/api/account/channels',headers={'X-Story-Account':'50'},
+                       json={'title':'Synthetic channel','username':'test_channel','pin':False,
+                             'request_id':'high-slot-channel-request','post_links':'https://t.me/source/1'})
+    assert result.status_code==200,result.text
+    job=db.job(result.json()['posts_job_id'])
+    assert job['kind']=='channel_posts' and db.claim()==job['id']
+    assert root.all('SELECT * FROM jobs')==[]
+
+
 def post_job(db, config, urls=None):
     account(db, config)
     db.execute('INSERT INTO channels VALUES(?,?,?,?,?)',

@@ -50,7 +50,7 @@ function invalidateReads(){readCache.clear();readGeneration++;dashboardNextRead=
 let accountSlot=1,accountEpoch=0,accountWrites=0,peopleRequest=0;
 try{const saved=window.localStorage?.getItem('zavod.active_account');if(/^(?:[1-9]|[1-4][0-9]|50)$/.test(saved||''))accountSlot=Number(saved);}catch{}
 function accountLimit(){return [30,50].includes(state.max_accounts)?state.max_accounts:15;}
-function managementOnly(slot=accountSlot){return accountLimit()===50&&slot>(state.queue_slots||30);}
+function managementOnly(slot=accountSlot){return slot>(state.queue_slots||accountLimit());}
 function managementNotice(){
  return `<div class="notice">${icon('account')}<span>Слот ${accountSlot} · Управление профилем. Фоновые задания здесь не выполняются.</span></div>`;
 }

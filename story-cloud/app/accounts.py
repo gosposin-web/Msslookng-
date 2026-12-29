@@ -10,9 +10,10 @@ from pathlib import Path
 from .db import DB
 
 MAX_ACCOUNTS = 50
-# The new slots are for account management only. Do not start additional
-# background workers or change queue concurrency on upgrade.
-QUEUE_SLOTS = 30
+QUEUE_SLOTS = MAX_ACCOUNTS
+# Keep legacy checkpoint sizes stable; additional namespaces are created
+# when an account is connected, independently of background worker capacity.
+_PREALLOCATED_SLOTS = 30
 SCOPED_TABLES = frozenset({
     'account', 'account_profile', 'sources', 'people', 'source_people',
     'jobs', 'job_people', 'views', 'view_attempts', 'events', 'runtime',
@@ -199,7 +200,7 @@ class AccountDB(DB):
             # Restore every existing namespace. Do not reserve pages for the
             # extra twenty slots in a full legacy checkpoint.
             with self.connect() as c:
-                slots = frozenset(existing_slots(c)).union(range(1, QUEUE_SLOTS + 1))
+                slots = frozenset(existing_slots(c)).union(range(1, _PREALLOCATED_SLOTS + 1))
             for slot in sorted(slots - {1}):
                 AccountDB(self.path, slot, pool=self._pool)
             from .fleet_safety import install
@@ -209,7 +210,7 @@ class AccountDB(DB):
 
     @property
     def provisioned(self):
-        return not self._pool or self.slot <= QUEUE_SLOTS or self.slot in self._pool.provisioned
+        return not self._pool or self.slot <= _PREALLOCATED_SLOTS or self.slot in self._pool.provisioned
 
     @contextmanager
     def panel_state(self):
@@ -221,11 +222,6 @@ class AccountDB(DB):
             yield _EmptyProfile(self.slot, preview)
         finally:
             preview.close()
-
-    def claim(self):
-        if self.slot <= QUEUE_SLOTS:
-            return super().claim()
-        return None
 
     def _ensure_slot(self):
         if self.provisioned:
@@ -310,7 +306,7 @@ class AccountHub:
             gateway.proxy_provider=lambda slot=slot:self.proxy_store.connection(slot)
         self.workers = {
             slot: worker_factory(db, self.gateways[slot], self.storage)
-            for slot, db in self.databases.items() if slot <= QUEUE_SLOTS
+            for slot, db in self.databases.items()
         }
         self.import_lock = asyncio.Lock()
         from contextvars import ContextVar

@@ -88,6 +88,9 @@ class Worker:
         needs_recovery=True
         while True:
             try:
+                if not getattr(self.db, 'provisioned', True):
+                    await asyncio.sleep(1)
+                    continue
                 if self.storage:
                     if not self.storage.ready:
                         await asyncio.sleep(1)

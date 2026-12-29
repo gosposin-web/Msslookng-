@@ -54,6 +54,65 @@ async def test_empty_cloud_slot_does_not_flush_or_poll_task_queues(setup,monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('cloud', [False, True])
+async def test_empty_high_slot_worker_does_not_allocate_a_namespace(setup, monkeypatch, cloud):
+    client, _, _, _, _ = setup
+    hub = client.app.state.hub
+    worker = hub.workers[50]
+    class Store:
+        ready=True
+        async def flush(self):raise AssertionError('Empty slot must not flush')
+    worker.storage = Store() if cloud else None
+    asleep=asyncio.Event()
+    original=asyncio.sleep
+    async def slept(seconds):
+        asleep.set()
+        await original(100)
+    monkeypatch.setattr('app.worker.asyncio.sleep', slept)
+    task=asyncio.create_task(worker.run())
+    try:
+        await asyncio.wait_for(asleep.wait(), 2)
+        assert not worker.db.provisioned
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):await task
+
+
+@pytest.mark.asyncio
+async def test_all_fifty_account_workers_can_run_independent_jobs_concurrently(setup):
+    client, _, _, _, config = setup
+    hub=client.app.state.hub
+    entered=set()
+    completed=set()
+    ready=asyncio.Event()
+    release=asyncio.Event()
+    finished=asyncio.Event()
+    for slot, worker in hub.workers.items():
+        account(worker.db, config, reactions=False)
+        worker.db.create_job('scan', {})
+        async def step(job, worker=worker, slot=slot):
+            entered.add(slot)
+            if len(entered)==50:ready.set()
+            await release.wait()
+            worker.db.update_job(job['id'], status='done')
+            completed.add(slot)
+            if len(completed)==50:finished.set()
+            return 0
+        worker.scan=step
+    tasks=[asyncio.create_task(worker.run()) for worker in hub.workers.values()]
+    try:
+        await asyncio.wait_for(ready.wait(), 10)
+        assert entered==set(range(1,51))
+        assert all(worker.db.one('SELECT status FROM jobs')['status']=='running' for worker in hub.workers.values())
+        release.set()
+        await asyncio.wait_for(finished.wait(), 10)
+        assert all(worker.db.one('SELECT status FROM jobs')['status']=='done' for worker in hub.workers.values())
+    finally:
+        for task in tasks:task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('exc',[errors.SessionRevokedError(None),errors.UserDeactivatedBanError(None),
                               AccountAccessError('ACCOUNT_FROZEN','Аккаунт заморожен.')])
 async def test_account_wide_failure_pauses_all_queued_work(setup,exc):
