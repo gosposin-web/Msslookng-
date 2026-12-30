@@ -16,6 +16,7 @@ from .policy import VIEW_LIMIT_24H, REACTION_LIMIT_24H, author_reaction
 from .account_safety import (state as safety_state, protect, BLOCK_CODES, require_active,
                              check_recovery, effect_failed, effect_succeeded)
 from .account_appeal import advance_appeal
+from .chat_cleanup import advance as advance_chat_cleanup
 from . import fleet_safety
 from .reaction_limits import (author_used, pacing_budget, wait_message, record_flood_wait,
                               require_no_flood_wait, reserve_attempt)
@@ -109,6 +110,9 @@ class Worker:
                             fleet_safety.log_verified(self.db)
                     recovered_generation=generation
                     needs_recovery=False
+                if await advance_chat_cleanup(self.db,self.gateway,self.storage):
+                    await asyncio.sleep(1)
+                    continue
                 if fleet_safety.workers_stopped(self.db):
                     await asyncio.sleep(1)
                     continue
@@ -269,16 +273,15 @@ class Worker:
                 reason=''
                 if isinstance(exc,TimeoutError) and read_clock and read_clock.save_expired:
                     code='READ_SAVE_TIMEOUT'
-                    status='waiting' if retries<=3 else 'paused'
-                    reason='storage' if status=='waiting' else 'storage_error'
+                    status='waiting'
+                    reason='storage' if retries<=3 else 'storage_recovery'
                     message=(f'За {READ_SAVE_SECONDS} секунд сервер не дождался сохранения в облаке. '+
-                             ('Повторим автоматически.' if status=='waiting' else
-                              'Чат на паузе. Проверьте хранилище перед продолжением.'))
+                             'Поиск продолжится автоматически после ожидания и восстановления сохранения.')
                 else:
                     message=(f'Сервер не успел завершить шаг за {STEP_DEADLINE_SECONDS} секунд. '+
                              ('Повторим автоматически.' if status=='waiting' else 'Попытки исчерпаны.')
                              if expired else friendly_error(exc))
-                next_run=0 if status=='paused' else now()+min(300,15*2**retries)
+                next_run=0 if status=='paused' else now()+min(900 if code=='READ_SAVE_TIMEOUT' else 300,15*2**min(retries,6))
                 self.db.update_job(job_id,status=status,pause_reason=reason,
                                    retries=retries,next_run=next_run,message=message)
                 logging.getLogger('story_cloud.worker').warning(

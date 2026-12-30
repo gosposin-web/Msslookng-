@@ -347,7 +347,7 @@ def test_russian_names_and_smileys_may_repeat_without_blocking_a_new_plan(monkey
     first=generator.plan_for({})
     second=generator.plan_for({}, {'plan':first})
     assert first['first_name']==second['first_name']=='Алина ✊'
-    assert first['last_name']==second['last_name']=='Чек био'
+    assert first['last_name']=='Чек био' and second['last_name']=='Смотри закреп'
     assert first['avatar'][:9]!=second['avatar'][:9]
 
 
@@ -358,3 +358,13 @@ def test_name_ack_must_confirm_the_emoji_as_well_as_the_call_to_action(panel,mon
     result=create(client).json()['generation']
     assert result['status']=='uncertain' and result['steps']['name']['status']=='uncertain'
     assert result['steps']['photo']['status']=='skipped' and len(effects(protocol))==1
+
+
+def test_surnames_are_varied_valid_and_avoid_previous_and_other_connected_accounts():
+    choices=generator.SURNAMES
+    assert len(choices)>=80 and len(set(choices))==len(choices)
+    assert all(0<len(value)<=64 for value in choices)
+    used=set(choices[:-3])
+    profile={'last_name':choices[-3]};previous={'plan':{'last_name':choices[-2]}}
+    assert generator.plan_for(profile,previous,used)['last_name']==choices[-1]
+    assert generator.plan_for(profile,previous,set(choices))['last_name'] not in {choices[-3],choices[-2]}

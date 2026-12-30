@@ -34,7 +34,29 @@ NAMES = (('Алина', 'alina'), ('Анна', 'anna'), ('Мария', 'maria'),
          ('Надежда', 'nadya'), ('Людмила', 'lyuda'), ('Любовь', 'lyuba'), ('Вера', 'vera'))
 EMOJIS = ('✊', '😁', '😊', '✨', '🌸', '💫', '💛', '😌', '🌿', '🦋', '☀️', '😎')
 SURNAMES = ('Чек био', 'Смотри закреп', 'Чекни опис', 'Читай описание',
-            'Загляни в био', 'Больше в описании')
+            'Загляни в био', 'Больше в описании', 'Смотри описание', 'Смотри мой профиль',
+            'Открой описание', 'Открой моё био', 'Открой профиль', 'Открой закреп',
+            'Открой мой канал', 'Открой канал в профиле', 'Почитай био', 'Почитай описание',
+            'Почитай закреп', 'Загляни в профиль', 'Загляни в описание', 'Загляни в мой канал',
+            'Загляни в закреп', 'Посмотри био', 'Посмотри описание', 'Посмотри закреп',
+            'Посмотри профиль', 'Посмотри мой канал', 'Читай био', 'Читай закреп',
+            'Читай мой профиль', 'Чекни био', 'Чекни профиль', 'Чекни закреп',
+            'Чекни описание', 'Проверь био', 'Проверь профиль', 'Проверь описание',
+            'Проверь закреп', 'Ссылка в био', 'Ссылка в описании', 'Ссылка в профиле',
+            'Канал в профиле', 'Канал в описании', 'Мой канал в био', 'Всё в био',
+            'Всё в описании', 'Всё в закрепе', 'Всё в профиле', 'Подробности в био',
+            'Подробности в описании', 'Подробности в закрепе', 'Подробности в профиле',
+            'Подробнее в био', 'Подробнее в описании', 'Подробнее в закрепе', 'Подробнее в профиле',
+            'Начни с био', 'Начни с описания', 'Начни с закрепа', 'Начни с профиля',
+            'Зайди в профиль', 'Зайди в мой канал', 'Перейди в профиль', 'Перейди в мой канал',
+            'Нажми на канал в профиле', 'Загляни — всё в описании', 'Открой — всё в закрепе',
+            'Самое интересное в био', 'Самое интересное в закрепе', 'Важное в описании',
+            'Важное в закрепе', 'Главное в био', 'Главное в описании', 'Главное в закрепе',
+            'Больше в профиле', 'Больше в закрепе', 'Больше в моём канале',
+            'Продолжение в профиле', 'Продолжение в описании', 'Продолжение в канале',
+            'Все детали в био', 'Все детали в описании', 'Все детали в закрепе',
+            'Все детали в профиле', 'Загляни за подробностями', 'Открой профиль — там детали',
+            'Загляни в канал — там больше')
 BIOS = ('В каждом дне есть место хорошему', 'Счастье складывается из мелочей',
         'Сохраняй моменты, которые согревают', 'Мечтам нужны маленькие шаги',
         'Смотри на мир с любопытством', 'Пусть сегодня будет чуть больше света')
@@ -94,10 +116,12 @@ def latest(db):
     return public_result(row) if row else None
 
 
-def plan_for(profile, previous=None):
+def plan_for(profile, previous=None, used_surnames=()):
     first, stem = secrets.choice(NAMES)
     first += ' '+secrets.choice(EMOJIS)
-    suffix = secrets.choice(SURNAMES)
+    own = {profile.get('last_name', ''), (previous or {}).get('plan', {}).get('last_name', '')}
+    available = [value for value in SURNAMES if value not in own and value not in used_surnames]
+    suffix = secrets.choice(available or [value for value in SURNAMES if value not in own])
     about = secrets.choice(BIOS)
     # Only the selected phrase goes into the bio. A pinned channel is separate.
     old = (previous or {}).get('plan', {}).get('avatar', '')
@@ -107,7 +131,7 @@ def plan_for(profile, previous=None):
             'about': about, 'avatar': portrait}
 
 
-async def generate(db, gateway, storage, request_id):
+async def generate(db, gateway, storage, request_id, *, used_surnames=()):
     if not re.fullmatch(r'[A-Za-z0-9_-]{16,80}', request_id):
         raise AccountAccessError('REQUEST_INVALID', 'Обновите форму генератора.')
     account = db.account()
@@ -134,17 +158,17 @@ async def generate(db, gateway, storage, request_id):
         guard()
 
     token=PROFILE_GUARD.set(guard)
-    try:return await _apply(db,gateway,storage,request_id,uid,last,generation,guard,durable)
+    try:return await _apply(db,gateway,storage,request_id,uid,last,generation,guard,durable,used_surnames)
     finally:PROFILE_GUARD.reset(token)
 
 
-async def _apply(db,gateway,storage,request_id,uid,last,generation,guard,durable):
+async def _apply(db,gateway,storage,request_id,uid,last,generation,guard,durable,used_surnames):
     guard()
     require_active(db)
     mark_stage('profile')
     profile = await gateway.read_profile()
     guard()
-    plan = plan_for(profile,last)
+    plan = plan_for(profile,last,used_surnames)
     # All expensive image validation happens before the first profile mutation.
     mark_stage('avatar')
     photo, thumbnail = await asyncio.to_thread(avatar,plan['avatar'])
