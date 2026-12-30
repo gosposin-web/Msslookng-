@@ -854,6 +854,31 @@ function accountCards(){
 }
 
 
+const channelTitleEmojis=['🥺','🫪','😸','🔥','😻','🥰','😇','😈','😎','😘','🤩','✨','💜','🩷','🫶','💫','💕','🫧','🌙','🌸','🦋'];
+// Match the profile generator: a Latin name stem and four random bytes in hex.
+const channelUsernameStems=['alina','anna','maria','eva','sofia','daria','vika','polina','alisa','kira','valeria','milana','liza','nika','katya','nastya','elena','galina','olga','irina','natalya','tanya','sveta','yulia','nadya','lyuda','lyuba','vera'];
+function generatedChannelValue(field){
+ const choose=values=>values[crypto.getRandomValues(new Uint32Array(1))[0]%values.length];
+ if(field==='title'){
+  const first=choose(channelTitleEmojis),second=choose(channelTitleEmojis.filter(emoji=>emoji!==first));
+  return (first+second).repeat(5);
+ }
+ const suffix=Array.from(crypto.getRandomValues(new Uint8Array(4)),value=>value.toString(16).padStart(2,'0')).join('');
+ return choose(channelUsernameStems)+'_'+suffix;
+}
+function generateChannelField(target){
+ const name=target.dataset.channelGenerate;
+ if(!['title','username'].includes(name))return;
+ const form=target.closest('#channel-create-form'),field=form?.elements[name];
+ if(!form?.isConnected||!field||form.querySelector('fieldset')?.disabled)return;
+ field.readOnly=target.checked;
+ if(target.checked)field.value=generatedChannelValue(name);
+ if(name==='username'){
+  delete form.dataset.usernameProbe;
+  const result=form.querySelector('.username-result');
+  if(result){result.textContent='';delete result.dataset.state;}
+ }
+}
 function postImportFields(){
  if(managementOnly())return '';
  if(!workspaceFeatures())return "<p class='field-hint'>Перенос начальных публикаций станет доступен после обновления сервера.</p>";
@@ -862,7 +887,7 @@ function postImportFields(){
 function channelForms(){
  const disabled=profileLoading||profileBusy||!state.account;
  const channels=state.channels||[];
- return `<div class='channels-layout'><details class='card channel-create-panel' id='channel-create-panel' ${channels.length?'':'open'}><summary>${icon('plus')}Создать канал</summary>${state.channel_management_version===2?`<div class='page-actions'>${button('channel-sync','Проверить мои каналы в Telegram','light small','','refresh')}</div>`:''}<p class='form-intro'>Канал создаётся от аккаунта ${accountSlot}. Ссылки на посты можно добавить сразу.</p><form id='channel-create-form'><fieldset ${disabled?'disabled':''}><input type='hidden' name='request_id' value='${crypto.randomUUID()}'><label class='field'><span>Название канала</span><input name='title' maxlength='128' required placeholder='Мой канал'></label><label class='field'><span>Публичный username</span><input name='username' minlength='5' maxlength='33' required placeholder='@my_channel' autocapitalize='off' autocomplete='off' spellcheck='false'><small>5–32 символа, первая — латинская буква.</small></label>${usernameTools('channel')}<label class='field'><span>Описание канала</span><textarea name='about' maxlength='255' rows='3' placeholder='О чём этот канал'></textarea></label>${postImportFields()}<label class='check-field'><input name='pin' type='checkbox' checked><span>Закрепить в профиле аккаунта ${accountSlot}</span></label><div id='channel-create-error' class='inline-error' role='alert'></div><button class='btn primary' type='submit'>Создать канал</button></fieldset></form></details><section class='card owned-channels'><div class='section-top'><h2>Созданные каналы</h2><span class='tag'>${number(channels.length)}</span></div>${channels.length?channels.map(c=>`<article class='owned-channel'><div class='owned-channel-heading'><span class='source-icon'>${icon('chat')}</span><div><h3>${esc(c.title)}</h3><p>${c.username?'@'+esc(c.username):'Username не установлен'}</p></div></div><details class='channel-edit'><summary>Изменить username</summary><form class='channel-username-form' data-channel='${esc(c.id)}'><fieldset ${disabled?'disabled':''}><label class='field'><span>Username канала</span><input name='username' value='${esc(c.username||'')}' minlength='5' maxlength='33' required autocapitalize='off' autocomplete='off'></label>${usernameTools('channel')}<div class='inline-error' role='alert'></div><button type='submit' class='btn light small'>Сохранить username</button></fieldset></form></details>${button('pin-created-channel','Закрепить в профиле','light small',`data-id='${esc(c.id)}' ${!c.username?'disabled':''}`)}</article>`).join(''):empty('chat','Каналов пока нет','Создайте первый канал в форме рядом.')}</section></div>`;
+ return `<div class='channels-layout'><details class='card channel-create-panel' id='channel-create-panel' ${channels.length?'':'open'}><summary>${icon('plus')}Создать канал</summary>${state.channel_management_version===2?`<div class='page-actions'>${button('channel-sync','Проверить мои каналы в Telegram','light small','','refresh')}</div>`:''}<p class='form-intro'>Канал создаётся от аккаунта ${accountSlot}. Ссылки на посты можно добавить сразу.</p><form id='channel-create-form'><fieldset ${disabled?'disabled':''}><input type='hidden' name='request_id' value='${crypto.randomUUID()}'><label class='field'><span>Название канала</span><input name='title' maxlength='128' required placeholder='Мой канал'></label><label class='check-field'><input id='channel-auto-title' name='auto_title' type='checkbox' data-channel-generate='title'><span>Сгенерировать автоматически название</span></label><label class='field'><span>Публичный username</span><input name='username' minlength='5' maxlength='33' required placeholder='@my_channel' autocapitalize='off' autocomplete='off' spellcheck='false'><small>5–32 символа, первая — латинская буква.</small></label><label class='check-field'><input id='channel-auto-username' name='auto_username' type='checkbox' data-channel-generate='username'><span>Сгенерировать автоматически юзернейм</span></label>${usernameTools('channel')}<label class='field'><span>Описание канала</span><textarea name='about' maxlength='255' rows='3' placeholder='О чём этот канал'></textarea></label>${postImportFields()}<label class='check-field'><input name='pin' type='checkbox' checked><span>Закрепить в профиле аккаунта ${accountSlot}</span></label><div id='channel-create-error' class='inline-error' role='alert'></div><button class='btn primary' type='submit'>Создать канал</button></fieldset></form></details><section class='card owned-channels'><div class='section-top'><h2>Созданные каналы</h2><span class='tag'>${number(channels.length)}</span></div>${channels.length?channels.map(c=>`<article class='owned-channel'><div class='owned-channel-heading'><span class='source-icon'>${icon('chat')}</span><div><h3>${esc(c.title)}</h3><p>${c.username?'@'+esc(c.username):'Username не установлен'}</p></div></div><details class='channel-edit'><summary>Изменить username</summary><form class='channel-username-form' data-channel='${esc(c.id)}'><fieldset ${disabled?'disabled':''}><label class='field'><span>Username канала</span><input name='username' value='${esc(c.username||'')}' minlength='5' maxlength='33' required autocapitalize='off' autocomplete='off'></label>${usernameTools('channel')}<div class='inline-error' role='alert'></div><button type='submit' class='btn light small'>Сохранить username</button></fieldset></form></details>${button('pin-created-channel','Закрепить в профиле','light small',`data-id='${esc(c.id)}' ${!c.username?'disabled':''}`)}</article>`).join(''):empty('chat','Каналов пока нет','Создайте первый канал в форме рядом.')}</section></div>`;
 }
 function channelsPage(){
  return title('КАНАЛЫ','Каналы',state.account?`${esc(state.account.name)} · аккаунт ${accountSlot}`:'Выберите подключённый аккаунт.')+(state.account?channelForms():`<section class='card'>${empty('account','Нужен Telegram-аккаунт','Подключите аккаунт или выберите его в верхней панели.',button('go-account','Открыть аккаунты','primary'))}</section>`);
@@ -1219,6 +1244,7 @@ document.addEventListener('click',async e=>{
 });
 document.addEventListener('change',async e=>{
  try{
+ if(e.target.dataset?.channelGenerate){generateChannelField(e.target);return;}
  if(e.target.id==='dashboard-hour'){const value=Number(e.target.value);if(Number.isInteger(value)&&value>=0&&value<24){dashboardHour=value;render();}return;}
  if(e.target.id==='dashboard-task-picker'){const value=e.target.value;if(value&&!dashboardTasks?.tasks?.some(t=>t.kind+':'+t.id===value)&&value!==dashboardTaskKey)return;dashboardTaskKey=value;dashboardTaskData=null;dashboardUpdated=0;dashboardRequest++;if(value)await loadDashboard(true);else{dashboardLoading=false;render();}return;}
  if(e.target.id==='task-status-filter'){taskFilter=['all','active','waiting','done','failed'].includes(e.target.value)?e.target.value:'all';selectedTaskCards.clear();render();return;}
