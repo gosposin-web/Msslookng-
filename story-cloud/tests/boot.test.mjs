@@ -33,6 +33,7 @@ async function harness(responder,wakeUrl='',returned=false){
  return {elements,timers,intervals,requests,context,frames,navigations,settle,
   async submitExisting(form){for(const handler of handlers.submit||[])await handler({target:form,preventDefault(){}});await settle();},
   async changeField(id,value){for(const handler of handlers.change||[])await handler({target:{id,value,closest:()=>null}});await settle();},
+  async changeElement(target){for(const handler of handlers.change||[])await handler({target});await settle();},
   async retry(){const entry=[...timers.entries()].filter(([,t])=>t.delay!==6500).sort((a,b)=>a[1].due-b[1].due)[0];assert(entry,'Expected a scheduled retry');const [key,timer]=entry;timers.delete(key);clock=Math.max(clock,timer.due);await timer.fn();await settle();},
   async message(event){for(const handler of handlers['window:message']||[])await handler(event);await settle();},
   async visibility(value){document.visibilityState=value;for(const handler of handlers.visibilitychange||[])await handler();await settle();},
@@ -763,6 +764,73 @@ test('Channel retry keeps the creation identity and partial success is escaped',
  assert(posts.every(r=>JSON.parse(r.options.body).request_id===fields.request_id));assert.equal(JSON.parse(posts[1].options.body).pin,true);
  const html=h.elements['#dialog'].innerHTML;
  assert.match(html,/&lt;script&gt;/);assert.match(html,/&lt;img/);assert.doesNotMatch(html,/<script>|<img src=x>/);assert.match(html,/Повторный канал не создан/);
+});
+
+test('Channel creation offers separate automatic title and username checkboxes',async()=>{
+ const h=await harness((path,_,options)=>scopedNormal(path,options));
+ await h.clickAction('select-account',{slot:'2'});
+ await h.clickAction('go-channels');
+ const html=h.elements['#app'].innerHTML;
+ assert.match(html,/name='auto_title' type='checkbox' data-channel-generate='title'/);
+ assert.match(html,/Сгенерировать автоматически название/);
+ assert.match(html,/name='auto_username' type='checkbox' data-channel-generate='username'/);
+ assert.match(html,/Сгенерировать автоматически юзернейм/);
+ assert.doesNotMatch(html,/name='auto_(?:title|username)'[^>]*checked/);
+ assert.ok(!h.requests.some(request=>request.path==='/api/account/channels'));
+});
+
+test('Generated channel titles have ten alternating emojis and usernames match the profile format',async()=>{
+ const h=await harness(normal);
+ for(let i=0;i<50;i++){
+  const title=vm.runInContext("generatedChannelValue('title')",h.context),emojis=Array.from(title);
+  assert.equal(emojis.length,10);
+  assert.notEqual(emojis[0],emojis[1]);
+  assert.ok(emojis.every((emoji,index)=>emoji===emojis[index%2]));
+  assert.ok(emojis.every(emoji=>/\p{Extended_Pictographic}/u.test(emoji)));
+  const username=vm.runInContext("generatedChannelValue('username')",h.context);
+  assert.match(username,/^[a-z]+_[0-9a-f]{8}$/);
+  assert.ok(username.length>=5&&username.length<=32);
+ }
+});
+
+test('Channel generation fills fields locally, permits manual editing and retains the draft on retry',async()=>{
+ let attempts=0;
+ const h=await harness((path,count,options)=>path==='/api/account/channels'?
+  ++attempts===1?json({detail:'Проверьте username'},409):json({channel:{id:'42',title:'Канал',username:'new_channel'},pinned:false}):scopedNormal(path,options));
+ await h.clickAction('select-account',{slot:'2'});
+ const submit={innerHTML:'Создать канал',isConnected:true,disabled:false},fieldset={disabled:false};
+ const result={textContent:'Ранее проверен',dataset:{state:'available'}};
+ const form={id:'channel-create-form',dataset:{usernameProbe:'old-probe'},isConnected:true,matches:()=>false,
+  elements:{request_id:{value:'generated-channel-request'},title:{value:'Ручное название'},username:{value:'manual_channel'},about:{value:'Описание'},pin:{value:'on'}},
+  get fields(){return Object.fromEntries(Object.entries(this.elements).map(([name,field])=>[name,field.value]));},
+  querySelector:selector=>selector==='fieldset'?fieldset:selector==='.username-result'?result:submit};
+ const toggle=(name,checked)=>({dataset:{channelGenerate:name},checked,closest:selector=>selector==='#channel-create-form'?form:null});
+ const before=h.requests.length;
+ await h.changeElement(toggle('title',true));
+ const title=form.elements.title.value;
+ assert.equal(Array.from(title).length,10);
+ assert.equal(form.elements.title.readOnly,true);
+ assert.equal(form.elements.username.value,'manual_channel');
+ await h.changeElement(toggle('username',true));
+ const username=form.elements.username.value;
+ assert.match(username,/^[a-z]+_[0-9a-f]{8}$/);
+ assert.equal(form.elements.username.readOnly,true);
+ assert.equal(result.textContent,'');assert.equal(result.dataset.state,undefined);
+ assert.equal(form.dataset.usernameProbe,undefined);
+ assert.equal(h.requests.length,before);
+ await h.changeElement(toggle('title',false));
+ assert.equal(form.elements.title.readOnly,false);assert.equal(form.elements.title.value,title);
+ await h.submitExisting(form);await h.submitExisting(form);
+ const requests=h.requests.filter(request=>request.path==='/api/account/channels');
+ assert.equal(requests.length,2);
+ for(const request of requests){
+  const body=JSON.parse(request.options.body);
+  assert.equal(body.title,title);assert.equal(body.username,username);
+  assert.equal(body.request_id,'generated-channel-request');
+  assert.equal(request.options.headers['X-Story-Account'],'2');
+ }
+ await h.changeElement(toggle('username',false));
+ assert.equal(form.elements.username.readOnly,false);assert.equal(form.elements.username.value,username);
 });
 
 test('An uncertain channel creation disables resubmitting the same form',async()=>{
