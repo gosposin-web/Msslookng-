@@ -31,6 +31,8 @@ from .accounts import AccountHub, MAX_ACCOUNTS, QUEUE_SLOTS
 from .dialogs import DialogReader
 from .progress import Operations, mark_stage
 from .channels import create_channel as create_owned_channel, sync_channels
+from .chat_cleanup import (start as start_chat_cleanup, cancel as cancel_chat_cleanup,
+                           public_state as chat_cleanup_state)
 from .account_appeal import begin_appeal, stop_appeal, public_appeal
 from .reaction_limits import (pacing_budget, save_settings as save_reaction_settings,
                               record_flood_wait, require_no_flood_wait)
@@ -218,6 +220,11 @@ class ChannelInput(BaseModel):
     request_id: str = Field(min_length=16,max_length=80)
     post_links: str = Field(default='',max_length=8000)
     hide_author: bool = False
+
+
+class ChatCleanupInput(BaseModel):
+    request_id: str = Field(min_length=16,max_length=80)
+    account_id: str = Field(pattern=r'^[0-9]{1,24}$')
 
 
 class UsernameCheckInput(BaseModel):
@@ -537,6 +544,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 'work_schedule_version':1,'work_schedule':work_state(db),
                 'safety_version':1,'account_safety':public_safety(db),'appeal_version':1,
                 'account_appeal':public_appeal(db,gateway.cipher),'channel_management_version':2,
+                'chat_cleanup_version':1,'chat_cleanup':chat_cleanup_state(db),'queue_recovery_version':1,
                 'view_limit_24h':VIEW_LIMIT_24H,'cooldown_until':cooldown['value'] if cooldown else 0,
                 'telegram_api_configured':bool(config.telegram_api_id and config.telegram_api_hash) or config.public_api_defaults,
                 'telegram_api_mode':'custom' if config.telegram_api_id and config.telegram_api_hash else 'public' if config.public_api_defaults else 'required',
@@ -731,6 +739,28 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
             return result
         return await profile_action(read,result_key='page',timeout=25,wait_for_lock=4)
 
+    @app.get('/api/account/chat-cleanup')
+    def cleanup_status(login=Depends(authenticated)):
+        return {'cleanup':chat_cleanup_state(db),'active_account':db.slot}
+
+    @app.post('/api/account/chat-cleanup')
+    async def cleanup_start(body: ChatCleanupInput,login=Depends(authenticated)):
+        try:
+            result=start_chat_cleanup(db,body.request_id,body.account_id)
+            if storage:await storage.flush()
+            return {'ok':True,'cleanup':result,'active_account':db.slot}
+        except SnapshotError as exc:raise HTTPException(503,str(exc)) from None
+        except AccountAccessError as exc:return error_response(exc)
+
+    @app.post('/api/account/chat-cleanup/{request_id}/cancel')
+    async def cleanup_cancel(request_id: str,login=Depends(authenticated)):
+        try:
+            result=cancel_chat_cleanup(db,request_id)
+            if storage:await storage.flush()
+            return {'ok':True,'cleanup':result,'active_account':db.slot}
+        except SnapshotError as exc:raise HTTPException(503,str(exc)) from None
+        except AccountAccessError as exc:return error_response(exc)
+
     @app.get('/api/account/profile')
     async def profile(login=Depends(authenticated)):
         return await profile_action(gateway.read_profile)
@@ -858,7 +888,8 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
         if db.one('SELECT id FROM profile_generations WHERE id=?',(body.request_id,)):
             try:return {'ok':True,'generation':generation_result(db,body.request_id)|{'replayed':True}}
             except AccountAccessError as exc:return error_response(exc)
-        return await profile_action(lambda:generate_profile(db,gateway,storage,body.request_id),
+        used_surnames={item.get('last_name','') for item in hub.public_accounts()}
+        return await profile_action(lambda:generate_profile(db,gateway,storage,body.request_id,used_surnames=used_surnames),
                                     result_key='generation',timeout=90,wait_for_lock=8)
 
     @app.get('/api/account/profile/generate/{request_id}')
@@ -983,6 +1014,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 c.execute('DELETE FROM discovery_cache')
                 c.execute('DELETE FROM channel_requests')
                 c.execute('DELETE FROM channels')
+                c.execute('DELETE FROM chat_cleanups')
                 c.execute('DELETE FROM jobs WHERE id IN (SELECT job_id FROM masslook_task_jobs)')
                 c.execute('DELETE FROM masslook_tasks')
             db.event('Аккаунт отключён. Локальные данные сессии и аудитории удалены.')

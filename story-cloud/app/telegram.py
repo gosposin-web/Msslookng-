@@ -533,6 +533,99 @@ class TelegramGateway(AppealGateway):
         return {'id':str(channel.id),'title':channel.title,'username':channel.username,
                 'peer':self.cipher.encrypt(json.dumps({'id':channel.id,'hash':channel.access_hash}).encode())}
 
+    def _cleanup_pack_peer(self, peer):
+        if isinstance(peer, types.InputPeerChannel):
+            value={'kind':'channel','id':peer.channel_id,'hash':peer.access_hash}
+        elif isinstance(peer, types.InputPeerChat):
+            value={'kind':'chat','id':peer.chat_id}
+        elif isinstance(peer, types.InputPeerUser):
+            value={'kind':'user','id':peer.user_id,'hash':peer.access_hash}
+        else:
+            raise AccountAccessError('CLEANUP_PEER_UNAVAILABLE','Не удалось безопасно определить чат.')
+        return self.cipher.encrypt(json.dumps(value).encode()).decode()
+
+    def _cleanup_unpack_peer(self, token):
+        try:
+            value=json.loads(self.cipher.decrypt(token))
+            if type(value['id']) is not int or value['id']<=0:raise ValueError
+            if value['kind']=='chat':return types.InputPeerChat(value['id'])
+            if type(value['hash']) is not int:raise ValueError
+            if value['kind']=='channel':return types.InputPeerChannel(value['id'],value['hash'])
+            if value['kind']=='user':return types.InputPeerUser(value['id'],value['hash'])
+        except Exception:
+            pass
+        raise AccountAccessError('CLEANUP_PEER_UNAVAILABLE','Сохранённый адрес чата недоступен. Запустите очистку заново.')
+
+    async def cleanup_page(self, cursor=None):
+        client=await self.client_for_account()
+        me=await client.get_me(input_peer=True)
+        if str(getattr(me,'user_id',''))!=self.db.account()['user_id']:
+            raise AccountAccessError('ACCOUNT_CHANGED','Подключение аккаунта изменилось.')
+        options={'limit':101,'ignore_migrated':True}
+        if cursor:
+            options.update(offset_peer=self._cleanup_unpack_peer(cursor['peer']),
+                           offset_id=cursor['offset_id'],ignore_pinned=True,
+                           offset_date=datetime.fromtimestamp(cursor['date'],timezone.utc) if cursor['date'] else None)
+        dialogs=await client.get_dialogs(**options)
+        targets=[];protected=unknown=0
+        for dialog in dialogs[:100]:
+            entity=dialog.entity
+            if not isinstance(entity,(types.Chat,types.Channel)):
+                if isinstance(entity,(types.ChatForbidden,types.ChannelForbidden)):unknown+=1
+                continue
+            if getattr(entity,'left',False) or getattr(entity,'deactivated',False) or getattr(entity,'migrated_to',None):continue
+            if getattr(entity,'creator',False) or getattr(entity,'admin_rights',None) is not None:
+                protected+=1
+                continue
+            try:peer=self._cleanup_pack_peer(dialog.input_entity)
+            except AccountAccessError:
+                unknown+=1
+                continue
+            targets.append({'key':str(dialog.id),'peer':peer})
+        next_cursor=None
+        if len(dialogs)>100:
+            last=dialogs[99]
+            offset=getattr(getattr(last,'message',None),'id',0)
+            date=int(last.date.timestamp()) if getattr(last,'date',None) else 0
+            next_cursor={'peer':self._cleanup_pack_peer(last.input_entity),'offset_id':offset,
+                         'date':date,'key':f'{last.id}:{offset}:{date}'}
+        return {'targets':targets,'protected':protected,'unknown':unknown,'scanned':min(100,len(dialogs)),
+                'cursor':next_cursor}
+
+    async def cleanup_role(self, token):
+        peer=self._cleanup_unpack_peer(token)
+        if not isinstance(peer,(types.InputPeerChannel,types.InputPeerChat)):return 'unknown'
+        client=await self.client_for_account()
+        try:permissions=await client.get_permissions(peer,'me')
+        except errors.UserNotParticipantError:return 'absent'
+        except (errors.ChannelPrivateError,errors.ChatAdminRequiredError):return 'unknown'
+        if permissions.is_creator or permissions.is_admin:return 'protected'
+        participant=permissions.participant
+        if permissions.has_left:return 'absent'
+        if permissions.has_default_permissions:
+            return 'member' if str(getattr(participant,'user_id',''))==self.db.account()['user_id'] else 'unknown'
+        if isinstance(participant,types.ChannelParticipantBanned) and not participant.left:
+            return 'member' if str(getattr(participant.peer,'user_id',''))==self.db.account()['user_id'] else 'unknown'
+        return 'unknown'
+
+    async def cleanup_leave(self, token):
+        peer=self._cleanup_unpack_peer(token)
+        if not isinstance(peer,(types.InputPeerChannel,types.InputPeerChat)):
+            raise AccountAccessError('CLEANUP_PEER_UNAVAILABLE','Выход разрешён только из групп и каналов.')
+        # Called immediately after a fresh role check, under the same gateway
+        # lock. Never reconnect between that check and the leave request.
+        client=self.client
+        if not client or not client.is_connected():
+            raise AccountAccessError('CLEANUP_CONNECTION_CHANGED','Соединение изменилось. Повторим проверку прав.')
+        request=(functions.channels.LeaveChannelRequest(peer) if isinstance(peer,types.InputPeerChannel)
+                 else functions.messages.DeleteChatUserRequest(peer.chat_id,types.InputUserSelf(),revoke_history=False))
+        try:result=await client(request)
+        except errors.UserCreatorError:return 'protected'
+        except errors.UserNotParticipantError:return 'absent'
+        if result is None or result is False:
+            raise AccountAccessError('CHAT_LEAVE_UNCONFIRMED','Telegram не подтвердил выход. Повтор исключён.')
+        return 'left'
+
     async def owned_channels(self):
         client=await self.client_for_account()
         rows=[]

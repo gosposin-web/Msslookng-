@@ -243,13 +243,13 @@ async def test_timed_out_read_save_is_bounded_and_keeps_the_chat(setup,monkeypat
     for attempt in range(1,5):
         await tick(db,worker)
         row=db.job(jid)
-        assert row['status']==('waiting' if attempt<4 else 'paused')
+        assert row['status']=='waiting'
         assert row['retries']==attempt and row['query_count']==0
         assert 'сохранени' in row['message'] and 'Telegram' not in row['message']
-    assert row['pause_reason']=='storage_error' and not row['report_failed']
+    assert row['pause_reason']=='storage_recovery' and not row['report_failed']
     db.recover()
     db.resume_automatic()
-    assert db.job(jid)['status']=='paused'
+    assert db.job(jid)['status']=='waiting'
     assert db.claim() is None and not discovery_state(db)['hour_used']
     assert 'code=READ_SAVE_TIMEOUT' in caplog.text and 'slot=1' in caplog.text
     assert jid not in caplog.text and '@test_group' not in caplog.text
@@ -487,3 +487,17 @@ def test_restart_resumes_only_safe_masslook_reads_and_keeps_pauses_and_intents(s
     db.recover()
     assert db.job(uncertain)['unconfirmed']==1
     assert db.job(legacy)['status']=='queued' and gateway.calls==[]
+
+
+def test_legacy_read_save_pauses_resume_without_changing_manual_or_uncertain_work(setup):
+    _,db,_,_,config=setup;account(db,config)
+    for phase in ('gather','check','view'):
+        jid=db.create_job('masslook',{'phase':phase})
+        db.update_job(jid,status='paused',pause_reason='storage_error',next_run=0)
+        db.resume_automatic()
+        assert db.job(jid)['status']==('queued' if phase in ('gather','check') else 'paused')
+    for reason,payload in [('manual',{'phase':'gather'}),('storage_error',{'phase':'gather','uncertain':True}),('storage_error',{'phase':'check','sending':True})]:
+        jid=db.create_job('masslook',payload)
+        db.update_job(jid,status='paused',pause_reason=reason)
+        db.resume_automatic()
+        assert db.job(jid)['status']=='paused'

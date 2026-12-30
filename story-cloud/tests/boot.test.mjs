@@ -1972,3 +1972,47 @@ test('All fifty account slots can open background job pages when the backend ena
   }
  }
 });
+
+test('Chat cleanup asks for confirmation above Dialogs and sends the selected account once',async()=>{
+ let cleanup=null,writes=0;
+ const h=await harness((path,count,options)=>{
+  if(path==='/api/state')return json(zavodTwoState(1,{chat_cleanup_version:1,dialogs_version:1}));
+  if(path==='/api/account/chat-cleanup'){
+   if(options.method==='POST'){
+    writes++;const input=JSON.parse(options.body);assert.equal(input.account_id,'90001');
+    cleanup={id:input.request_id,status:'queued',phase:'scan',message:'Собираем группы',scanned:0};
+   }
+   return json({active_account:1,cleanup});
+  }
+  return normal(path);
+ });
+ await h.clickAction('go-account');
+ const html=h.elements['#app'].innerHTML;
+ assert.ok(html.indexOf("data-action='cleanup-open'")>=0&&html.indexOf("data-action='cleanup-open'")<html.indexOf("data-action='dm-open'"));
+ await h.clickAction('cleanup-open');
+ assert.equal(writes,0);
+ const content=h.elements['#dialog'].innerHTML;
+ assert.match(content,/администратор или владелец/);assert.match(content,/личные переписки/);
+ const id=content.match(/data-id='([^']+)'/)[1];
+ await h.clickAction('cleanup-start',{id,account:'90001',epoch:'0'});
+ assert.equal(writes,1);assert.match(h.elements['#dialog'].innerHTML,/Очистка чатов/);
+ await h.clickAction('close-dialog');
+ assert.equal(writes,1);
+});
+
+test('Chat cleanup hides until supported and rejects confirmation after selecting another account',async()=>{
+ let version=0,writes=0;
+ const h=await harness((path,count,options)=>{
+  if(path==='/api/state')return json(zavodTwoState(Number(options.headers['X-Story-Account']||1),{chat_cleanup_version:version}));
+  if(path==='/api/account/chat-cleanup'){
+   if(options.method==='POST')writes++;
+   return json({cleanup:null});
+  }
+  return normal(path);
+ });
+ await h.clickAction('go-account');assert.doesNotMatch(h.elements['#app'].innerHTML,/data-action=['"]cleanup-open['"]/);
+ version=1;await h.poll();await h.clickAction('cleanup-open');
+ await h.clickAction('select-account',{slot:'30'});
+ await h.clickAction('cleanup-start',{id:'synthetic-cleanup-request',account:'90001',epoch:'0'});
+ assert.equal(writes,0);
+});

@@ -77,7 +77,7 @@ async function selectAccount(value){
  if(dialog.open&&dialog.dataset.login!=='true')dialog.close();
  try{window.localStorage?.setItem('zavod.active_account',String(next));}catch{}
  if(avatarPreview){URL.revokeObjectURL(avatarPreview);avatarPreview='';}
- state={...state,account:null,proxy:null,accounts,sources:[],jobs:[],events:[],channels:[],source_imports:[],masslook_tasks:[],job_counts:{},queue_pause:null,view_budget:null,reaction_policy_version:0,task_delete_version:0,max_file_chats:200,discovery_version:0,discovery:null,task_bulk_version:0,chat_report_version:0,profile_generator_version:0,anime_version:0,dialogs_version:0,profile_generation:null,reaction_report_version:0,reaction_reason_labels:{},reaction_pacing_version:0,reaction_pacing:null,work_schedule_version:0,work_schedule:null,safety_version:0,account_safety:null,appeal_version:0,account_appeal:null,channel_management_version:0,stats:{people:0,active:0,views_24h:0},cooldown_until:0};
+ state={...state,account:null,proxy:null,accounts,sources:[],jobs:[],events:[],channels:[],source_imports:[],masslook_tasks:[],job_counts:{},queue_pause:null,view_budget:null,reaction_policy_version:0,task_delete_version:0,max_file_chats:200,discovery_version:0,discovery:null,task_bulk_version:0,chat_report_version:0,profile_generator_version:0,anime_version:0,dialogs_version:0,chat_cleanup_version:0,chat_cleanup:null,profile_generation:null,reaction_report_version:0,reaction_reason_labels:{},reaction_pacing_version:0,reaction_pacing:null,work_schedule_version:0,work_schedule:null,safety_version:0,account_safety:null,appeal_version:0,account_appeal:null,channel_management_version:0,stats:{people:0,active:0,views_24h:0},cooldown_until:0};
  selected.clear();people=[];totalPeople=0;offset=0;source='';search='';activeOnly=true;jobsShown=40;profileLoading=false;render();
  try{await sync();if(page==='account'){await loadProxies();if(state.account)await refreshProfile();}}
  catch(err){if(!['ACCOUNT_CHANGED','READ_SUPERSEDED'].includes(err.code))toast(err.message||'Не удалось загрузить аккаунт. Нажмите «Обновить».');}
@@ -1131,15 +1131,70 @@ async function runProfileGenerator(){
   else showDialog(dialogTitle('Генерация · аккаунт '+slot)+`<p class='inline-error' role='alert'>${esc(err.message)}${err.hint?' '+esc(err.hint):''}</p><p>Проверьте профиль. Повторное нажатие использует тот же запрос и не повторяет подтверждённые изменения.</p><div class='dialog-actions'>${button('close-dialog','Закрыть','light')}</div>`);
  }finally{profileBusy=false;if(epoch===accountEpoch&&page==='account')render();lockProfileForms(page==='account'&&!state.account?.profile_loaded);}
 }
+const chatCleanup=(()=>{
+ let busy=false;
+ const active=value=>['queued','running','waiting'].includes(value?.status);
+ function report(value){
+  if(!value)return '<p>Очистка ещё не запускалась.</p>';
+  return `<p role='status'>${esc(value.message)}</p>${active(value)?activityBar(value.phase==='scan'?'Собираем список чатов':'Проверяем права и выходим',value.phase==='scan'?undefined:value.position,value.phase==='scan'?undefined:value.total):''}<dl><div><dt>Проверено диалогов</dt><dd>${number(value.scanned)}</dd></div><div><dt>Вышли из чатов</dt><dd>${number(value.left)}</dd></div><div><dt>Сохранены: администратор или владелец</dt><dd>${number(value.protected)}</dd></div><div><dt>Права не подтверждены — сохранены</dt><dd>${number(value.unknown)}</dd></div><div><dt>Выход не подтверждён — без повтора</dt><dd>${number(value.unconfirmed)}</dd></div></dl>${active(value)?button('cleanup-cancel','Остановить очистку','danger',`data-id='${esc(value.id)}'`):''}`;
+ }
+ function present(value){
+  state.chat_cleanup=value;
+  const slot=accountSlot,epoch=accountEpoch,token=crypto.randomUUID();
+  showDialog(dialogTitle('Очистка чатов · аккаунт '+slot)+`<section id='cleanup-progress' aria-live='polite'>${report(value)}</section><p class='field-hint'>Личные переписки сохраняются. Очистка продолжится на сервере после закрытия окна.</p><div class='dialog-actions'>${button('close-dialog','Закрыть','light')}</div>`);
+  dialog.dataset.cleanup=token;
+  const visible=()=>dialog.open&&dialog.dataset.cleanup===token&&epoch===accountEpoch&&slot===accountSlot;
+  async function poll(){
+   if(!visible())return;
+   try{
+    const result=await api('/api/account/chat-cleanup');
+    if(!visible())return;
+    state.chat_cleanup=result.cleanup;
+    const panel=document.getElementById('cleanup-progress');if(panel)panel.innerHTML=report(result.cleanup);
+    if(!active(result.cleanup))return;
+   }catch(error){if(!visible()||error.status===401)return;}
+   if(visible())setTimeout(poll,3000);
+  }
+  if(active(value))setTimeout(poll,1500);
+ }
+ async function action(name,target){
+  if(!online()||!state.account||state.chat_cleanup_version!==1||busy)return;
+  if(name==='cleanup-open'){
+   const epoch=accountEpoch,result=await api('/api/account/chat-cleanup');
+   if(epoch!==accountEpoch)return;
+   if(active(result.cleanup)){present(result.cleanup);return;}
+   showDialog(dialogTitle('Выйти из всех чатов?')+`<p>Аккаунт <strong>${accountSlot} · ${esc(state.account.name)}</strong> выйдет из групп и каналов, где он обычный участник.</p><p>Чаты, где он администратор или владелец, и личные переписки сохранятся. Если права не удастся проверить, чат будет пропущен.</p><p class='notice warning'>Для повторного вступления в закрытые чаты может понадобиться новая ссылка-приглашение.</p><div class='dialog-actions'>${button('close-dialog','Отмена','light')}${button('cleanup-start','Выйти из чатов','danger',`data-epoch='${accountEpoch}' data-account='${esc(state.account.user_id)}' data-id='${crypto.randomUUID()}'`)}</div>`);
+   return;
+  }
+  const epoch=accountEpoch;
+  if(name==='cleanup-start'&&(Number(target.dataset.epoch)!==epoch||target.dataset.account!==String(state.account.user_id)))throw scopeChanged();
+  busy=true;target.disabled=true;
+  try{
+   let result;
+   if(name==='cleanup-start'){
+    try{result=await api('/api/account/chat-cleanup',{method:'POST',body:{request_id:target.dataset.id,account_id:target.dataset.account}});}
+    catch(error){
+     if(epoch!==accountEpoch)throw error;
+     const recovered=await api('/api/account/chat-cleanup').catch(()=>null);
+     if(recovered?.cleanup?.id!==target.dataset.id)throw error;
+     result=recovered;
+    }
+   }else if(name==='cleanup-cancel')result=await api('/api/account/chat-cleanup/'+encodeURIComponent(target.dataset.id)+'/cancel',{method:'POST'});
+   if(epoch===accountEpoch&&result)present(result.cleanup);
+  }finally{busy=false;if(target.isConnected)target.disabled=false;}
+ }
+ return {action};
+})();
+
 function accountPage(){
  let body;
- if(state.account){body=`<h2>Аккаунт ${accountSlot} · Профиль Telegram</h2><p class='form-intro'>Изменения сохраняются в вашем аккаунте Telegram.</p><div class='connected-account'><span class='avatar' data-profile-avatar>${profileAvatar()}</span><div><h3 id='profile-current-name'>${esc(state.account.name)}</h3><p id='profile-current-username'>${state.account.username?'@'+esc(state.account.username):'ID '+esc(state.account.user_id)}</p></div></div><div class='profile-toolbar'>${state.dialogs_version===1?button('dm-open','Диалоги','light dm-open','','chat'):''}${button('refresh-profile','Обновить из Telegram','light','','refresh')}${button('recovery-open','Разморозка','light','','lock')}${generatorFeatures()?`<div id='profile-generator-controls' class='profile-generator-controls'>${generatorControls()}</div>`:''}<span id='profile-loading' role='status'>${profileLoading?activityBar('Проверяем профиль…'):''}</span></div><div id='profile-error' class='inline-error' role='alert'></div><div id='profile-generator-status'>${generatorReport()}</div>${profileSections()}<div class='notice'>${icon('lock')}<span>Создана отдельная сессия ZAVOD 2.1. Её можно завершить здесь или в разделе «Устройства» в Telegram.</span></div><p class='form-intro'>Подключён ${esc(date(state.account.created_at))}. Архив tdata после импорта удалён.</p>${button('confirm-disconnect','Отключить аккаунт','danger','','logout')}`;}
+ if(state.account){body=`<h2>Аккаунт ${accountSlot} · Профиль Telegram</h2><p class='form-intro'>Изменения сохраняются в вашем аккаунте Telegram.</p><div class='connected-account'><span class='avatar' data-profile-avatar>${profileAvatar()}</span><div><h3 id='profile-current-name'>${esc(state.account.name)}</h3><p id='profile-current-username'>${state.account.username?'@'+esc(state.account.username):'ID '+esc(state.account.user_id)}</p></div></div><div class='profile-toolbar'>${state.chat_cleanup_version===1?button('cleanup-open','Выйти из всех чатов','light','','logout'):''}${state.dialogs_version===1?button('dm-open','Диалоги','light dm-open','','chat'):''}${button('refresh-profile','Обновить из Telegram','light','','refresh')}${button('recovery-open','Разморозка','light','','lock')}${generatorFeatures()?`<div id='profile-generator-controls' class='profile-generator-controls'>${generatorControls()}</div>`:''}<span id='profile-loading' role='status'>${profileLoading?activityBar('Проверяем профиль…'):''}</span></div><div id='profile-error' class='inline-error' role='alert'></div><div id='profile-generator-status'>${generatorReport()}</div>${profileSections()}<div class='notice'>${icon('lock')}<span>Создана отдельная сессия ZAVOD 2.1. Её можно завершить здесь или в разделе «Устройства» в Telegram.</span></div><p class='form-intro'>Подключён ${esc(date(state.account.created_at))}. Архив tdata после импорта удалён.</p>${button('confirm-disconnect','Отключить аккаунт','danger','','logout')}`;}
  else body=`<h2>Аккаунт ${accountSlot} · Подключение через tdata</h2><p class='form-intro'>Загрузите ZIP с папкой tdata. Из архива будет выбран активный аккаунт Telegram Desktop.</p>${!server?`<div class='notice warning'>${icon('cloud')}<span>Импорт откроется после запуска сервера. В предпросмотре файлы не загружаются и данные аккаунта не запрашиваются.</span></div>`:''}<form id='tdata-form'><fieldset ${!server?'disabled':''}><label class='field'><span>Архив tdata</span><input name='file' type='file' accept='.zip,application/zip' required><small>ZIP до 20 МБ. Файлы авторизации без кэша и медиа.</small></label>${!state.telegram_api_configured?`<div class='field-row'><label class='field'><span>API ID</span><input name='api_id' type='text' inputmode='numeric' pattern='[0-9]+' placeholder='12345678' required autocomplete='off'></label><label class='field'><span>API Hash</span><input name='api_hash' type='password' placeholder='32 символа' minlength='32' maxlength='32' required autocomplete='off'></label></div><p class='links-inline'>Параметры своего приложения: <a href='https://my.telegram.org/apps' target='_blank' rel='noopener noreferrer'>my.telegram.org</a>. Их достаточно ввести при подключении.</p>`:''}${state.telegram_api_mode==='public'?`<div class='notice'>${icon('info')}<span>Доступны опубликованные параметры Telegram Desktop. Для рабочего приложения Telegram требует собственные API ID и API Hash; инструкция находится в блоке «Быстрый доступ».</span></div>`:''}${state.telegram_api_configured?`<details ${state.telegram_api_mode==='public'?'open':''}><summary>Свои API ID и API Hash</summary><div class='field-row'><label class='field'><span>API ID</span><input name='api_id' type='text' inputmode='numeric' pattern='[0-9]+' placeholder='Оставить по умолчанию' autocomplete='off'></label><label class='field'><span>API Hash</span><input name='api_hash' type='password' placeholder='Оставить по умолчанию' minlength='32' maxlength='32' autocomplete='off'></label></div><p class='links-inline'>Параметры собственного приложения можно бесплатно получить с телефона на <a href='https://my.telegram.org/apps' target='_blank' rel='noopener noreferrer'>my.telegram.org</a>.</p></details>`:''}<details><summary>Пароли, если они установлены</summary><label class='field'><span>Код-пароль Telegram Desktop</span><input name='passcode' type='password' autocomplete='off' maxlength='512' placeholder='Если tdata зашифрована'><small>Локальный код-пароль исходного Telegram Desktop.</small></label><label class='field'><span>Пароль двухэтапной проверки</span><input name='password' type='password' autocomplete='off' maxlength='512' placeholder='Если включена в Telegram'><small>Нужен Telegram для создания отдельной облачной сессии.</small></label></details><div id='import-error' class='inline-error' role='alert'></div><div class='form-bottom'><small>Пароли и исходный архив не сохраняются после импорта.</small><button type='submit' class='btn primary'>${icon('lock')}Подключить аккаунт</button></div></fieldset></form>`;
  const panes=`<div class='account-tabs' role='group' aria-label='Настройки аккаунта'>${button('account-pane',state.account?'Профиль':'Подключение',accountPane==='profile'?'primary':'light',"data-pane='profile'")}${button('account-pane','Прокси',accountPane==='proxy'?'primary':'light',"data-pane='proxy'")}${state.account?button('go-channels','Каналы','light','','chat'):''}</div>`;
  return title('УПРАВЛЕНИЕ TELEGRAM','Аккаунты',`${connectedAccounts().length} из ${accountLimit()} подключено. Выбран аккаунт ${accountSlot}.`,button('add-account','Добавить аккаунт','primary',`${connectedAccounts().length>=accountLimit()?'disabled':''}`,'plus'))+(managementOnly()?managementNotice():'')+storagePanel()+accountCards()+panes+(managementOnly()?'':workSchedulePanel()+discoveryPanel()+reactionPacingPanel())+(accountPane==='proxy'?`<section class='card proxy-card' id='proxy-section'>${proxySection()}</section>`:`<div class='account-grid'><section class='card'>${body}</section><aside class='card account-help'><h2>Быстрый доступ</h2>${apiSetupGuide()}<p>Выбранный аккаунт виден в верхней панели. Здесь вы редактируете только его профиль.</p><div class='quick-actions'>${button('go-sources','Добавить чаты','light','','chat')}${button('go-channels','Создать канал','light','','plus')}${button('go-jobs','Открыть задания','light','','jobs')}</div><details><summary>Подключение и хранение</summary><p>Сессии хранятся зашифрованно. Исходный архив tdata и пароли после импорта удаляются. При отключении удаляются сессия и аудитория выбранного аккаунта.</p></details></aside></div>`)+(server?`<div class='footer-logout'>${state.auth_mode==='chatgpt'?`<a class='btn light' href='/signout-with-chatgpt?return_to=%2F' target='_top'>${icon('logout')}Выйти из панели</a>`:button('logout','Выйти из панели','light','','logout')}</div>`:'');
 }
 
-function showDialog(content,login=false){dialogViewer.clear(false);delete dialog.dataset.generation;delete dialog.dataset.task;delete dialog.dataset.chatReport;delete dialog.dataset.bulkToken;dialog.innerHTML=`<div class='dialog-inner'>${content}</div>`;dialog.dataset.login=login?'true':'false';if(!dialog.open)dialog.showModal();}
+function showDialog(content,login=false){dialogViewer.clear(false);delete dialog.dataset.cleanup;delete dialog.dataset.generation;delete dialog.dataset.task;delete dialog.dataset.chatReport;delete dialog.dataset.bulkToken;dialog.innerHTML=`<div class='dialog-inner'>${content}</div>`;dialog.dataset.login=login?'true':'false';if(!dialog.open)dialog.showModal();}
 function dialogTitle(t){return `<div class='dialog-title'><h2>${t}</h2><button type='button' class='round-btn' data-action='close-dialog' aria-label='Закрыть'>${icon('close')}</button></div>`;}
 function showLogin(){showDialog(`<div class='dialog-title'><h2>Вход в личную панель</h2></div><p>Введите пароль, заданный при запуске сервера.</p><form id='login-form'><label class='field'><span>Пароль панели</span><input name='password' type='password' autocomplete='current-password' required autofocus></label><div id='login-error' class='inline-error' role='alert'></div><button class='btn primary' type='submit'>Войти в панель</button></form>`,true);}
 function addSource(){showDialog(dialogTitle('Добавить чат')+`<p>Укажите группу, к которой есть доступ у подключённого аккаунта.</p><form id='source-form'><label class='field'><span>Ссылка или username группы</span><input name='ref' placeholder='t.me/название_группы' required maxlength='200' autocomplete='off' autocapitalize='off'></label><label class='mode-choice'><input type='radio' name='mode' value='members' checked><span><strong>Участники группы</strong><small>Люди из доступного аккаунту списка участников.</small></span></label><label class='mode-choice'><input type='radio' name='mode' value='authors'><span><strong>Авторы сообщений</strong><small>Авторы из доступной переписки, до 5 000 последних сообщений.</small></span></label><label class='field' style='margin-top:19px'><span>Сколько людей собрать</span><input name='max_users' type='number' inputmode='numeric' min='1' max='5000' value='300' required><small>Начните с небольшой аудитории. Проверка историй запускается в этом же задании.</small></label><div id='source-error' class='inline-error' role='alert'></div><div class='dialog-actions'>${button('close-dialog','Отмена','light')}<button class='btn primary' type='submit'>Добавить чат</button></div></form>`);}
@@ -1200,6 +1255,7 @@ document.addEventListener('click',async e=>{
   if(action==='new-task'){if(online())newMasslookTask();return;}
   if(action==='task-chats'){if(online())await showTaskChats(id,Number(target.dataset.offset)||0);return;}
   if(['task-pause','task-resume','task-cancel'].includes(action)){if(!online())return;await api(`/api/masslook/tasks/${encodeURIComponent(id)}/control`,{method:'POST',body:{action:action.slice(5)}});await sync();return;}
+  if(action?.startsWith('cleanup-')){await chatCleanup.action(action,target);return;}
   if(action?.startsWith('dm-')){await dialogViewer.action(action,id);return;}
   if(action==='generate-profile'){await runProfileGenerator();return;}
   if(action==='recovery-open'){recoveryDialog();return;}

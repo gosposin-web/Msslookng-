@@ -37,6 +37,10 @@ class DB:
                     about TEXT NOT NULL DEFAULT '', is_premium INTEGER,
                     personal_channel_id TEXT NOT NULL DEFAULT '',personal_channel_title TEXT NOT NULL DEFAULT '',
                     personal_channel_username TEXT NOT NULL DEFAULT '',phone TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS chat_cleanups (
+                    id TEXT PRIMARY KEY,account_id TEXT NOT NULL,status TEXT NOT NULL,
+                    payload TEXT NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,
+                    next_run INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS sources (
                     id TEXT PRIMARY KEY, ref TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
                     mode TEXT NOT NULL, max_users INTEGER NOT NULL, created_at INTEGER NOT NULL);
@@ -347,6 +351,16 @@ class DB:
         for row in self.all("SELECT * FROM jobs WHERE status='paused' AND kind IN ('view','masslook')"):
             payload=json.loads(row['payload'])
             message=row['message']
+            if row['pause_reason']=='storage_error':
+                # Retry only interrupted reads. Explicit pauses and unknown
+                # Telegram writes still require their existing review flow.
+                if (row['kind']=='masslook' and payload.get('phase','gather') in ('gather','check')
+                        and not payload.get('uncertain') and not payload.get('sending')
+                        and row['next_run']<=now()):
+                    self.execute("""UPDATE jobs SET status='queued',pause_reason='',retries=0,
+                        message='Облачное сохранение восстановлено. Поиск продолжен автоматически.',updated_at=?
+                        WHERE id=? AND status='paused' AND pause_reason='storage_error'""",(now(),row['id']))
+                continue
             if row['pause_reason']=='storage' and row['next_run']>now():continue
             legacy=not row['pause_reason'] and message in old_negative|old_unknown
             if row['pause_reason'] not in ('storage','uncertain_view') and not legacy:
