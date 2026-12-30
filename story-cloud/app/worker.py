@@ -99,9 +99,9 @@ class Worker:
                     if not self.db.account():
                         await asyncio.sleep(1)
                         continue
-                    await self.storage.flush()
                 generation=getattr(self.storage,'restore_generation',0)
                 if needs_recovery or recovered_generation!=generation:
+                    if self.storage:await self.storage.flush()
                     self.db.recover()
                     self.log_recovery_state()
                     if self.storage and fleet_safety.held(self.db):
@@ -111,8 +111,11 @@ class Worker:
                     recovered_generation=generation
                     needs_recovery=False
                 if await advance_chat_cleanup(self.db,self.gateway,self.storage):
-                    await asyncio.sleep(1)
+                    await asyncio.sleep(0.25)
                     continue
+                # Cleanup saves its own intent immediately before the role check
+                # and leave. Other work still starts with a durable checkpoint.
+                if self.storage:await self.storage.flush()
                 if fleet_safety.workers_stopped(self.db):
                     await asyncio.sleep(1)
                     continue

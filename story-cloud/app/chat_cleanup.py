@@ -183,8 +183,10 @@ async def advance(db, gateway, storage=None):
             payload.pop('inflight',None)
             payload.pop('retries',None)
             sent=False
-            _persist(db,row,payload,'running',now()+2)
-            await durable()
+            # The next durable intent also saves this acknowledged outcome.
+            # Keeping the previous remote intent until then prevents a repeat
+            # after a crash, without a second cloud round trip per chat.
+            _persist(db,row,payload,'running',now())
             return True
     except asyncio.CancelledError:
         raise

@@ -221,15 +221,19 @@ async def test_fleet_hold_waits_and_never_clears_protection(selected):
 
 
 @pytest.mark.asyncio
-async def test_post_ack_save_failure_does_not_skip_two_chats(selected):
+async def test_next_intent_save_failure_keeps_the_prior_ack_and_does_not_skip_two_chats(selected):
     _,db,gateway,_=selected;start(selected);await step(db,gateway)
     class Store:
         ready=True;restore_generation=1
         async def flush(self):
             value=cleanup.public_state(db)
             if value['position'] and value['status']=='running':raise SnapshotError('Synthetic post ACK failure')
-    await step(db,gateway,Store())
+    store=Store()
+    await step(db,gateway,store)
+    assert cleanup.public_state(db)['position']==1
+    await step(db,gateway,store)  # Saving the next intent fails before any RPC.
     assert gateway.cleanup_calls==['0']
+    assert cleanup.public_state(db)['status']=='waiting'
     assert cleanup.public_state(db)['position']==1 and cleanup.public_state(db)['unconfirmed']==0
     await step(db,gateway)
     assert cleanup.public_state(db)['position']==2 and cleanup.public_state(db)['protected']==2
@@ -246,3 +250,69 @@ async def test_cancellation_during_a_leave_never_starts_another_one(selected):
     await step(db,gateway)
     assert cleanup.public_state(db)['status']=='cancelled'
     assert not await step(db,gateway) and gateway.cleanup_calls==['0']
+
+
+@pytest.mark.asyncio
+async def test_each_new_intent_saves_the_prior_ack_without_a_second_checkpoint(selected):
+    _,db,gateway,_=selected;start(selected);snapshots=[]
+    class Store:
+        ready=True;restore_generation=1
+        async def flush(self):snapshots.append(json.loads(db.one('SELECT payload FROM chat_cleanups')['payload']))
+    store=Store();await step(db,gateway,store)
+    for position in range(3):
+        before=len(snapshots)
+        await step(db,gateway,store)
+        assert len(snapshots)==before+1
+        assert snapshots[-1]['inflight']==position
+        assert cleanup.public_state(db)['position']==position+1
+        assert cleanup.public_state(db)['next_run']<=now()
+    assert snapshots[-1]['left']==1 and snapshots[-1]['protected']==2
+    assert gateway.cleanup_calls==['0','2']
+    await step(db,gateway,store)
+    assert snapshots[-1]['phase']=='done' and snapshots[-1]['left']==2
+    assert 'inflight' not in snapshots[-1]
+    assert len(snapshots)==5  # Scan, three intentions, final result (formerly eight).
+
+
+@pytest.mark.asyncio
+async def test_crash_after_local_ack_does_not_repeat_a_leave(selected):
+    _,db,gateway,_=selected;start(selected);saved=[]
+    class Store:
+        ready=True;restore_generation=1
+        async def flush(self):saved.append(db.one('SELECT * FROM chat_cleanups'))
+    store=Store();await step(db,gateway,store);await step(db,gateway,store)
+    assert gateway.cleanup_calls==['0'] and cleanup.public_state(db)['left']==1
+    # Simulate restoring the last acknowledged cloud checkpoint after a crash.
+    snapshot=saved[-1]
+    db.execute('UPDATE chat_cleanups SET payload=?,status=?,next_run=0',
+               (snapshot['payload'],snapshot['status']))
+    await step(db,gateway,store)
+    assert gateway.cleanup_calls==['0']
+    assert cleanup.public_state(db)['position']==2
+    assert cleanup.public_state(db)['unconfirmed']==1
+
+
+@pytest.mark.asyncio
+async def test_worker_does_not_upload_a_separate_ack_between_cleanup_intents(selected,monkeypatch):
+    import asyncio
+    client,db,gateway,_=selected;start(selected);worker=client.app.state.worker
+    pauses=[];snapshots=[];original_sleep=asyncio.sleep;clock=[now()+2]
+    monkeypatch.setattr(cleanup,'now',lambda:int(clock[0]))
+    class Store:
+        ready=True;restore_generation=1
+        async def flush(self):
+            value=json.loads(db.one('SELECT payload FROM chat_cleanups')['payload'])
+            status=cleanup.public_state(db)['status']
+            assert not (status=='running' and value['position']>0 and 'inflight' not in value)
+            snapshots.append(value)
+    worker.storage=Store()
+    async def sleep(seconds):
+        pauses.append(seconds);clock[0]+=seconds
+        if cleanup.public_state(db)['status']=='done':raise asyncio.CancelledError
+        if len(pauses)>15:raise AssertionError('Cleanup failed to advance')
+        await original_sleep(0)
+    monkeypatch.setattr('app.worker.asyncio.sleep',sleep)
+    with pytest.raises(asyncio.CancelledError):await worker.run()
+    assert gateway.cleanup_calls==['0','2']
+    assert len([s for s in snapshots if 'inflight' in s])==3
+    assert pauses[:4]==[0.25]*4
