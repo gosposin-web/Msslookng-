@@ -79,7 +79,7 @@ async def test_empty_high_slot_worker_does_not_allocate_a_namespace(setup, monke
 
 
 @pytest.mark.asyncio
-async def test_all_fifty_account_workers_can_run_independent_jobs_concurrently(setup):
+async def test_all_seventy_five_account_workers_can_run_independent_jobs_concurrently(setup):
     client, _, _, _, config = setup
     hub=client.app.state.hub
     entered=set()
@@ -92,17 +92,17 @@ async def test_all_fifty_account_workers_can_run_independent_jobs_concurrently(s
         worker.db.create_job('scan', {})
         async def step(job, worker=worker, slot=slot):
             entered.add(slot)
-            if len(entered)==50:ready.set()
+            if len(entered)==75:ready.set()
             await release.wait()
             worker.db.update_job(job['id'], status='done')
             completed.add(slot)
-            if len(completed)==50:finished.set()
+            if len(completed)==75:finished.set()
             return 0
         worker.scan=step
     tasks=[asyncio.create_task(worker.run()) for worker in hub.workers.values()]
     try:
         await asyncio.wait_for(ready.wait(), 10)
-        assert entered==set(range(1,51))
+        assert entered==set(range(1,76))
         assert all(worker.db.one('SELECT status FROM jobs')['status']=='running' for worker in hub.workers.values())
         release.set()
         await asyncio.wait_for(finished.wait(), 10)

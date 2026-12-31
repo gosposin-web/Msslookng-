@@ -2,7 +2,7 @@
 import hashlib
 import struct
 
-MAX_DATABASE = 32 * 1024 * 1024
+MAX_DATABASE = 48 * 1024 * 1024
 MAX_WIRE = 16 * 1024 * 1024
 MAX_PATCHES = 256
 BUNDLE_MAGIC = b'ZSC2\n'

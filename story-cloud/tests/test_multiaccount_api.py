@@ -20,7 +20,7 @@ def test_account_header_scopes_state_sources_and_jobs(setup):
     second = client.post('/api/sources', json={'ref':'@group_two'}).json()['id']
     state = client.get('/api/state').json()
     assert state['account']['user_id'] == '90002'
-    assert state['active_account'] == 2 and state['max_accounts'] == 50 and state['queue_slots'] == 50 and state['module_version'] == 2
+    assert state['active_account'] == 2 and state['max_accounts'] == 75 and state['queue_slots'] == 75 and state['module_version'] == 2
     assert {a['slot'] for a in state['accounts']} == {1,2}
     assert {r['id'] for r in state['sources']} == {second}
     assert client.delete('/api/sources/'+first).status_code == 200
@@ -28,7 +28,7 @@ def test_account_header_scopes_state_sources_and_jobs(setup):
     assert {r['id'] for r in client.get('/api/state').json()['sources']} == {first}
 
 
-@pytest.mark.parametrize('slot',['0','51','-1','hello','2; DROP TABLE account'])
+@pytest.mark.parametrize('slot',['0','76','-1','hello','2; DROP TABLE account'])
 def test_account_selection_is_bounded(setup,slot):
     client,*_ = setup
     login(client)
@@ -126,7 +126,7 @@ def test_queue_pause_names_the_head_job_and_resume_keeps_telegram_deadline(setup
     assert db.claim() is None
 
 
-@pytest.mark.parametrize('slot', [31, 50])
+@pytest.mark.parametrize('slot', [31, 50, 51, 75])
 def test_high_slots_support_background_jobs_and_keep_account_data_separate(setup, slot):
     client, db, _, _, config = setup
     hub = client.app.state.hub
@@ -140,8 +140,8 @@ def test_high_slots_support_background_jobs_and_keep_account_data_separate(setup
     assert not hub.databases[slot].provisioned
     state = client.get('/api/state',headers=headers).json()
     assert state['account'] is None and state['active_account'] == slot
-    assert state['max_accounts'] == state['queue_slots'] == 50
-    assert client.get('/api/accounts').json()['queue_slots'] == 50
+    assert state['max_accounts'] == state['queue_slots'] == 75
+    assert client.get('/api/accounts').json()['queue_slots'] == 75
     assert not hub.databases[slot].provisioned
     high=hub.databases[slot]
     connected(high, config, 90000+slot)

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .db import DB
 
-MAX_ACCOUNTS = 50
+MAX_ACCOUNTS = 75
 QUEUE_SLOTS = MAX_ACCOUNTS
 # Keep legacy checkpoint sizes stable; additional namespaces are created
 # when an account is connected, independently of background worker capacity.
@@ -198,7 +198,7 @@ class AccountDB(DB):
             from .proxies import create_proxy_schema
             create_proxy_schema(self)
             # Restore every existing namespace. Do not reserve pages for the
-            # extra twenty slots in a full legacy checkpoint.
+            # additional slots in a full legacy checkpoint.
             with self.connect() as c:
                 slots = frozenset(existing_slots(c)).union(range(1, _PREALLOCATED_SLOTS + 1))
             for slot in sorted(slots - {1}):
