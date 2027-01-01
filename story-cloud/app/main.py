@@ -31,6 +31,7 @@ from .accounts import AccountHub, MAX_ACCOUNTS, QUEUE_SLOTS
 from .dialogs import DialogReader
 from .progress import Operations, mark_stage
 from .channels import create_channel as create_owned_channel, sync_channels
+from .account_settings import choices as settings_choices, apply as apply_selected_settings
 from .chat_cleanup import (start as start_chat_cleanup, cancel as cancel_chat_cleanup,
                            public_state as chat_cleanup_state)
 from .account_appeal import begin_appeal, stop_appeal, public_appeal
@@ -180,6 +181,33 @@ class DiscoveryInput(BaseModel):
     hour_limit: int = Field(ge=1,le=3000,strict=True)
     day_limit: int = Field(ge=1,le=10000,strict=True)
     cache_seconds: int = Field(ge=0,le=600,strict=True)
+
+
+class SettingsAccountTarget(BaseModel):
+    model_config = {'extra': 'forbid'}
+    slot: int = Field(ge=1,le=MAX_ACCOUNTS,strict=True)
+    user_id: str = Field(pattern=r'^[0-9]{1,24}$')
+
+
+class SelectedDiscoverySettings(DiscoveryInput):
+    model_config = {'extra': 'forbid'}
+
+
+class SelectedReactionSettings(ReactionPacingInput):
+    model_config = {'extra': 'forbid'}
+
+
+class SelectedDiscoveryInput(BaseModel):
+    model_config = {'extra': 'forbid'}
+    targets: list[SettingsAccountTarget] = Field(min_length=1,max_length=MAX_ACCOUNTS)
+    settings: SelectedDiscoverySettings
+
+
+class SelectedReactionsInput(BaseModel):
+    model_config = {'extra': 'forbid'}
+    targets: list[SettingsAccountTarget] = Field(min_length=1,max_length=MAX_ACCOUNTS)
+    settings: SelectedReactionSettings | None = None
+    enabled: bool | None = Field(default=None,strict=True)
 
 
 class TaskTarget(BaseModel):
@@ -540,7 +568,7 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
                 'reaction_reason_labels':REACTION_REASONS,
                 'stats':{'people':counts['people'],'active':counts['active'],'views_24h':budget['confirmed']},
                 'view_budget':budget,'reaction_limit_24h':REACTION_LIMIT_24H,'reaction_policy_version':REACTION_POLICY_VERSION,
-                'reaction_pacing_version':1,'reaction_pacing':pacing_budget(db),
+                'reaction_pacing_version':1,'reaction_pacing':pacing_budget(db),'account_settings_version':1,
                 'work_schedule_version':1,'work_schedule':work_state(db),
                 'safety_version':1,'account_safety':public_safety(db),'appeal_version':1,
                 'account_appeal':public_appeal(db,gateway.cipher),'channel_management_version':2,
@@ -814,6 +842,27 @@ def create_app(config=None, gateway_factory=TelegramGateway, run_worker=True):
             return {'ok':True,'safety':result}
         except SnapshotError as exc:raise HTTPException(503,str(exc)) from None
         except Exception as exc:return error_response(exc)
+
+    @app.get('/api/accounts/settings')
+    def selected_settings_choices(login=Depends(authenticated)):
+        return {'accounts':settings_choices(hub),'active_account':db.slot,'max_accounts':MAX_ACCOUNTS}
+
+    async def selected_settings(targets,kind,values=None,enabled=None):
+        try:
+            result=await apply_selected_settings(hub,storage,[target.model_dump() for target in targets],
+                                                 kind=kind,values=values,enabled=enabled)
+            return {'ok':True,**result,'active_account':db.slot}
+        except ValueError as exc:raise HTTPException(422,str(exc)) from None
+        except SnapshotError as exc:raise HTTPException(503,str(exc)) from None
+
+    @app.post('/api/accounts/settings/discovery')
+    async def selected_discovery(body: SelectedDiscoveryInput,login=Depends(authenticated)):
+        return await selected_settings(body.targets,'discovery',body.settings.model_dump())
+
+    @app.post('/api/accounts/settings/reactions')
+    async def selected_reactions(body: SelectedReactionsInput,login=Depends(authenticated)):
+        values=body.settings.model_dump() if body.settings is not None else None
+        return await selected_settings(body.targets,'reactions',values,body.enabled)
 
     @app.post('/api/account/safety/reactions')
     async def safety_reactions(body: SwitchInput,login=Depends(authenticated)):

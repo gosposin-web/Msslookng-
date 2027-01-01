@@ -304,3 +304,20 @@ body{background:#f3f5f9;color:var(--ink)}
  .topbar{padding:0 8px;gap:5px}
  .mobile-brand img{display:none}
 }
+
+
+/* Explicit account selection for budget and reaction preferences. */
+#settings-choices{border:0;padding:0;margin:0;min-width:0}
+.settings-summary,.settings-outcomes{overflow-wrap:anywhere}
+.settings-selection-tools{display:flex;flex-wrap:wrap;gap:8px}
+.settings-account-list{max-height:min(42vh,420px);overflow:auto;overscroll-behavior:contain;border:1px solid #dce4ef;border-radius:12px}
+.settings-account-row{display:flex;align-items:center;gap:12px;min-height:64px;padding:12px;cursor:pointer;border-bottom:1px solid #e8edf4}
+.settings-account-row:last-child{border-bottom:0}
+.settings-account-row>input{flex:none;width:22px;height:22px;accent-color:#2867e9}
+.settings-account-row>span{display:grid;gap:4px;min-width:0;overflow-wrap:anywhere}
+.settings-account-row small{color:#65758b;line-height:1.4}
+.settings-account-row.unavailable{background:#f5f7fb;color:#65758b;cursor:default}
+.settings-account-row:focus-within{outline:2px solid #2867e9;outline-offset:-2px}
+#settings-account-search{font-size:16px}
+#settings-result:empty{display:none}
+@media(max-width:480px){.settings-selection-tools .btn{flex:1}.dialog-actions #settings-apply{white-space:normal}}

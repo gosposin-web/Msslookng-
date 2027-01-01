@@ -71,13 +71,14 @@ async function selectAccount(value){
  const next=Number(value);if(!Number.isInteger(next)||next<1||next>accountLimit())return;
  if(accountWrites||profileBusy){toast('Дождитесь завершения сохранения.');return;}
  if(next===accountSlot){await go('account');return;}
+ accountSettings.clear();
  const accounts=connectedAccounts();if(managementOnly(next)||!accounts.some(a=>Number(a.slot)===next)){page='account';accountPane='profile';}
  accountSlot=next;accountEpoch++;peopleRequest++;proxyRequest++;proxyData={rows:[],total:0,loaded:false};clearTimeout(searchTimer);resetDashboard();generationPendingId='';
  invalidateReads();selectedTaskCards.clear();taskFilter='all';pendingBulk=null;chatReportRequest++;
  if(dialog.open&&dialog.dataset.login!=='true')dialog.close();
  try{window.localStorage?.setItem('zavod.active_account',String(next));}catch{}
  if(avatarPreview){URL.revokeObjectURL(avatarPreview);avatarPreview='';}
- state={...state,account:null,proxy:null,accounts,sources:[],jobs:[],events:[],channels:[],source_imports:[],masslook_tasks:[],job_counts:{},queue_pause:null,view_budget:null,reaction_policy_version:0,task_delete_version:0,max_file_chats:200,discovery_version:0,discovery:null,task_bulk_version:0,chat_report_version:0,profile_generator_version:0,anime_version:0,dialogs_version:0,chat_cleanup_version:0,chat_cleanup:null,profile_generation:null,reaction_report_version:0,reaction_reason_labels:{},reaction_pacing_version:0,reaction_pacing:null,work_schedule_version:0,work_schedule:null,safety_version:0,account_safety:null,appeal_version:0,account_appeal:null,channel_management_version:0,stats:{people:0,active:0,views_24h:0},cooldown_until:0};
+ state={...state,account:null,proxy:null,accounts,sources:[],jobs:[],events:[],channels:[],source_imports:[],masslook_tasks:[],job_counts:{},queue_pause:null,view_budget:null,reaction_policy_version:0,task_delete_version:0,max_file_chats:200,discovery_version:0,discovery:null,task_bulk_version:0,chat_report_version:0,profile_generator_version:0,anime_version:0,dialogs_version:0,chat_cleanup_version:0,chat_cleanup:null,profile_generation:null,reaction_report_version:0,reaction_reason_labels:{},reaction_pacing_version:0,reaction_pacing:null,account_settings_version:0,work_schedule_version:0,work_schedule:null,safety_version:0,account_safety:null,appeal_version:0,account_appeal:null,channel_management_version:0,stats:{people:0,active:0,views_24h:0},cooldown_until:0};
  selected.clear();people=[];totalPeople=0;offset=0;source='';search='';activeOnly=true;jobsShown=40;profileLoading=false;render();
  try{await sync();if(page==='account'){await loadProxies();if(state.account)await refreshProfile();}}
  catch(err){if(!['ACCOUNT_CHANGED','READ_SUPERSEDED'].includes(err.code))toast(err.message||'Не удалось загрузить аккаунт. Нажмите «Обновить».');}
@@ -686,10 +687,93 @@ function confirmBulk(action){
  const token=crypto.randomUUID();pendingBulk={token,action,slot:accountSlot,epoch:accountEpoch,items:entries.map(({kind,item})=>({kind,id:item.id}))};
  showDialog(dialogTitle(action==='delete'?'Удалить выбранные задания?':'Приостановить выбранные задания?')+`<p>Аккаунт ${accountSlot}. Карточек: <strong>${number(entries.length)}</strong>.</p><ul class='bulk-preview'>${entries.slice(0,5).map(({item})=>`<li>${esc(item.name||item.message||'Задание')}</li>`).join('')}${entries.length>5?'<li>И ещё '+number(entries.length-5)+'</li>':''}</ul><p>${action==='delete'?'Карточки исчезнут с экрана. Учёт просмотров, реакций и неизвестных результатов сохранится.':'Дальнейшие шаги активных заданий остановятся до вашего продолжения. Завершённые задания сохранят своё состояние.'} Уже отправленный запрос сможет завершиться.</p><div class='dialog-actions'>${button('close-dialog','Отмена','light')}${button('confirm-bulk',action==='delete'?'Остановить и удалить':'На паузу',action==='delete'?'danger':'primary',`data-token='${token}'`)}</div>`);dialog.dataset.bulkToken=token;
 }
+const accountSettings=(()=>{
+ let pending=null,busy=false,request=0;
+ const current=p=>pending===p&&p.epoch===accountEpoch&&p.slot===accountSlot&&dialog.open&&dialog.dataset.settings===p.token;
+ const allowed=(p,a)=>p.enabled!==true||!a.blocked;
+ function summary(p){
+  const s=p.settings,parts=[];
+  if(p.kind==='discovery')parts.push(`Поиск: ${number(s.hour_limit)} в час, ${number(s.day_limit)} в сутки; кэш ${number(s.cache_seconds)} сек.`);
+  else{
+   if(s)parts.push(`Реакции: ${number(s.minute_limit)} в минуту, ${number(s.hour_limit)} в час; интервал ${number(s.interval_seconds)} сек.`);
+   parts.push(p.enabled===true?'Автореакции включатся.':p.enabled===false?'Автореакции выключатся.':'Включение автореакций останется прежним.');
+  }
+  return parts.join(' ');
+ }
+ function rows(p){
+  const query=p.search.trim().toLocaleLowerCase('ru');
+  const visible=p.accounts.filter(a=>`${a.slot} ${a.name} ${a.username||''}`.toLocaleLowerCase('ru').includes(query));
+  return visible.length?visible.map(a=>`<label class='settings-account-row ${allowed(p,a)?'':'unavailable'}'><input type='checkbox' data-settings-slot='${a.slot}' data-settings-token='${p.token}' ${p.selected.has(a.slot)?'checked':''} ${allowed(p,a)?'':'disabled'}><span><strong>${a.slot}. ${esc(a.name)}</strong><small>${a.username?'@'+esc(a.username)+' · ':''}${a.blocked?'Действует защитная пауза':a.reactions_enabled?'Автореакции включены':'Автореакции выключены'}</small>${!allowed(p,a)?'<small>Включение недоступно до снятия защиты.</small>':''}</span></label>`).join(''):'<p class="field-hint">Аккаунты не найдены.</p>';
+ }
+ function paint(p,updateRows=true){
+  if(!current(p))return;
+  const list=document.getElementById('settings-account-list'),count=document.getElementById('settings-selected-count'),apply=document.getElementById('settings-apply');
+  if(list&&updateRows)list.innerHTML=rows(p);
+  if(count)count.textContent='Выбрано: '+p.selected.size+' из '+p.accounts.length;
+  if(apply)apply.disabled=busy||!p.selected.size;
+ }
+ async function open(spec){
+  if(!online())return;
+  if(state.account_settings_version!==1)throw new Error('Дождитесь обновления выбора аккаунтов.');
+  if(busy){toast('Дождитесь завершения сохранения.');return;}
+  const p={...spec,settings:spec.settings?Object.freeze({...spec.settings}):null,token:crypto.randomUUID(),epoch:accountEpoch,slot:accountSlot,accounts:[],selected:new Set(),search:''};
+  const seq=++request;pending=p;
+  showDialog(dialogTitle('К каким аккаунтам применить?')+activityBar('Загружаем аккаунты'));
+  dialog.dataset.settings=p.token;
+  try{
+   const result=await api('/api/accounts/settings');
+   if(seq!==request||!current(p))return;
+   const seen=new Set();
+   p.accounts=(result.accounts||[]).filter(a=>Number.isInteger(a.slot)&&a.slot>=1&&a.slot<=accountLimit()&&typeof a.user_id==='string'&&/^[0-9]{1,24}$/.test(a.user_id)&&!seen.has(a.slot)&&seen.add(a.slot)).map(a=>({...a}));
+   if(p.accounts.some(a=>a.slot===p.slot&&allowed(p,a)))p.selected.add(p.slot);
+   showDialog(dialogTitle('К каким аккаунтам применить?')+`<p class='settings-summary'>${esc(summary(p))}</p><p class='field-hint'>Изменения получат только отмеченные аккаунты. Остальные сохранят свои настройки.</p><fieldset id='settings-choices'><label class='field'><span>Поиск аккаунта</span><input id='settings-account-search' type='search' placeholder='Имя, username или номер' autocomplete='off'></label><div class='settings-selection-tools'>${button('settings-all','Выбрать все','light small',`data-token='${p.token}'`)}${button('settings-none','Снять выбор','light small',`data-token='${p.token}'`)}</div><p id='settings-selected-count' role='status' aria-live='polite'>Выбрано: ${p.selected.size} из ${p.accounts.length}</p><div id='settings-account-list' class='settings-account-list'>${rows(p)}</div></fieldset><p class='field-hint'>Расход бюджета и обязательные паузы сохраняются.</p><div id='settings-result' role='status' aria-live='polite'></div><div class='dialog-actions'>${button('close-dialog','Отмена','light')}${button('settings-apply','Применить к выбранным','primary',`id='settings-apply' data-token='${p.token}' ${p.selected.size?'':'disabled'}`)}</div>`);
+   dialog.dataset.settings=p.token;
+  }catch(err){if(current(p)){pending=null;showDialog(dialogTitle('Не удалось загрузить аккаунты')+`<p role='alert'>${esc(err.message)}</p><div class='dialog-actions'>${button('close-dialog','Закрыть','light')}</div>`);}}
+ }
+ async function action(action,target){
+  const p=pending;if(!p||!current(p)||target.dataset.token!==p.token||busy)return;
+  if(action==='settings-all'){p.accounts.filter(a=>allowed(p,a)).forEach(a=>p.selected.add(a.slot));paint(p);return;}
+  if(action==='settings-none'){p.selected.clear();paint(p);return;}
+  if(action!=='settings-apply'||!p.selected.size)return;
+  const accounts=p.accounts.filter(a=>p.selected.has(a.slot)&&allowed(p,a));
+  if(!accounts.length)return;
+  const body={targets:accounts.map(a=>({slot:a.slot,user_id:a.user_id}))};
+  if(p.settings)body.settings={...p.settings};
+  if(p.kind==='reactions'&&typeof p.enabled==='boolean')body.enabled=p.enabled;
+  busy=true;target.disabled=true;
+  const choices=document.getElementById('settings-choices'),status=document.getElementById('settings-result');
+  if(choices)choices.disabled=true;
+  if(status)status.innerHTML=activityBar('Сохраняем настройки выбранных аккаунтов');
+  try{
+   const result=await api('/api/accounts/settings/'+p.kind,{method:'POST',body});
+   let refreshed=true;try{await sync();}catch{refreshed=false;}
+   const text=`Сохранено: ${number(result.applied)}. Пропущено: ${number(result.skipped)}. Ошибок: ${number(result.failed)}.`;
+   if(!current(p)){toast(text);return;}
+   const details=(result.results||[]).filter(r=>r.status!=='applied').map(r=>`<li>Аккаунт ${esc(r.slot)}: ${esc(r.message)}</li>`).join('');
+   pending=null;
+   showDialog(dialogTitle('Настройки применены')+`<p role='status'>${text}</p>${details?`<ul class='settings-outcomes'>${details}</ul>`:''}${refreshed?'':"<p class='notice'>Настройки сохранены. Обновите панель, чтобы увидеть текущее состояние.</p>"}<div class='dialog-actions'>${button('close-dialog','Закрыть','primary')}</div>`);
+  }catch(err){
+   if(!current(p))return;
+   // A lost reply is never an instruction to replay the write automatically.
+   pending=null;
+   showDialog(dialogTitle('Проверьте сохранение настроек')+`<p role='alert'>${esc(err.message||'Ответ сервера не получен.')}</p><p>Часть настроек могла сохраниться. Проверьте состояние аккаунтов перед повторным применением.</p><div class='dialog-actions'>${button('close-dialog','Закрыть','light')}</div>`);
+  }finally{busy=false;if(target.isConnected)target.disabled=false;}
+ }
+ function change(target){
+  const p=pending;if(!p||!current(p)||busy||target.dataset.settingsToken!==p.token)return;
+  const slot=Number(target.dataset.settingsSlot),account=p.accounts.find(a=>a.slot===slot);
+  if(!account||!allowed(p,account))return;
+  target.checked?p.selected.add(slot):p.selected.delete(slot);paint(p,false);
+ }
+ function search(value){const p=pending;if(p&&current(p)&&!busy){p.search=String(value);paint(p);}}
+ function clear(){pending=null;request++;delete dialog.dataset.settings;}
+ return {open,action,change,search,clear};
+})();
+
 function discoveryPanel(){
  const d=state.discovery;if(state.discovery_version!==1||!d||!state.account)return '';
  const s=d.settings||{};
- return `<section class='card discovery-card'><div class='quota-heading'><strong>Бюджет поиска · аккаунт ${accountSlot}</strong>${icon('search')}</div><div class='quota-counts'><span>Запросов за час: <b>${number(d.hour_used)} / ${number(s.hour_limit)}</b>${quotaMeter('Поиск за час',d.hour_used,s.hour_limit)}</span><span>За сутки: <b>${number(d.day_used)} / ${number(s.day_limit)}</b>${quotaMeter('Поиск за сутки',d.day_used,s.day_limit)}</span><span>Кэш пустых проверок: <b>${number(s.cache_seconds)} сек.</b></span></div>${d.next_available_at?`<p class='notice' role='status'>Бюджет поиска исчерпан. Автоматическое продолжение после ${esc(date(d.next_available_at))}.</p>`:''}<details data-keep='discovery-settings'><summary>Настроить поиск</summary><form id='discovery-form'><fieldset><div class='pacing-grid'><label class='field'><span>Запросов в час</span><input name='hour_limit' type='number' min='1' max='3000' step='1' value='${esc(s.hour_limit)}' required inputmode='numeric'></label><label class='field'><span>Запросов в сутки</span><input name='day_limit' type='number' min='1' max='10000' step='1' value='${esc(s.day_limit)}' required inputmode='numeric'></label><label class='field'><span>Кэш, секунд</span><input name='cache_seconds' type='number' min='0' max='600' step='1' value='${esc(s.cache_seconds)}' required inputmode='numeric'></label></div><p class='field-hint'>Учитываются попытки поисковых запросов, а не люди. Несколько людей могут проверяться одним запросом. Учёт начинается с этого обновления; при потере ответа попытка остаётся в бюджете. Окна скользящие, с точностью до минуты; настройки не обнуляют расход. Кэш 0 — выключен. Новая история может обнаружиться после истечения кэша. Внутренние бюджеты не гарантируют отсутствие ограничений Telegram.</p><div id='discovery-error' class='inline-error' role='alert'></div><button class='btn primary' type='submit'>Сохранить бюджет поиска</button></fieldset></form></details></section>`;
+ return `<section class='card discovery-card'><div class='quota-heading'><strong>Бюджет поиска · аккаунт ${accountSlot}</strong>${icon('search')}</div><div class='quota-counts'><span>Запросов за час: <b>${number(d.hour_used)} / ${number(s.hour_limit)}</b>${quotaMeter('Поиск за час',d.hour_used,s.hour_limit)}</span><span>За сутки: <b>${number(d.day_used)} / ${number(s.day_limit)}</b>${quotaMeter('Поиск за сутки',d.day_used,s.day_limit)}</span><span>Кэш пустых проверок: <b>${number(s.cache_seconds)} сек.</b></span></div>${d.next_available_at?`<p class='notice' role='status'>Бюджет поиска исчерпан. Автоматическое продолжение после ${esc(date(d.next_available_at))}.</p>`:''}<details data-keep='discovery-settings'><summary>Настроить поиск</summary><form id='discovery-form'><fieldset><div class='pacing-grid'><label class='field'><span>Запросов в час</span><input name='hour_limit' type='number' min='1' max='3000' step='1' value='${esc(s.hour_limit)}' required inputmode='numeric'></label><label class='field'><span>Запросов в сутки</span><input name='day_limit' type='number' min='1' max='10000' step='1' value='${esc(s.day_limit)}' required inputmode='numeric'></label><label class='field'><span>Кэш, секунд</span><input name='cache_seconds' type='number' min='0' max='600' step='1' value='${esc(s.cache_seconds)}' required inputmode='numeric'></label></div><p class='field-hint'>Учитываются попытки поисковых запросов, а не люди. Несколько людей могут проверяться одним запросом. Учёт начинается с этого обновления; при потере ответа попытка остаётся в бюджете. Окна скользящие, с точностью до минуты; настройки не обнуляют расход. Кэш 0 — выключен. Новая история может обнаружиться после истечения кэша. Внутренние бюджеты не гарантируют отсутствие ограничений Telegram.</p><div id='discovery-error' class='inline-error' role='alert'></div><button class='btn primary' type='submit'>${state.account_settings_version===1?'Выбрать аккаунты':'Сохранить бюджет поиска'}</button></fieldset></form></details></section>`;
 }
 async function showChatReport(sort='yield',offset=0){
  if(state.chat_report_version!==1)throw new Error('Дождитесь обновления отчётов.');
@@ -721,7 +805,7 @@ function reactionPolicyText(){if(safetyFeatures()&&!state.account_safety?.reacti
 function reactionPacingPanel(){
  const p=state.reaction_pacing;if(state.reaction_pacing_version!==1||!p||!state.account)return '';
  const s=p.settings||{},enabled=!!state.account_safety?.reactions_enabled,waitUntil=Math.max(p.next_available_at||0,p.day_next_available_at||0);
- return `<section class='card pacing-card'><div class='quota-heading'><strong>Автореакции · аккаунт ${accountSlot}</strong>${button('safety-reactions',enabled?'Выключить':'Включить','light small',`${safetyBlocked()?'disabled':''} data-enabled='${enabled?'false':'true'}'`)}</div><p><strong>${enabled?'Включены':'Выключены'}</strong> · одна реакция автору за 24 часа.</p><div class='quota-counts'><span>Попыток за минуту: <b>${number(p.minute_used)} / ${number(s.minute_limit)}</b>${quotaMeter('Реакции за минуту',p.minute_used,s.minute_limit)}</span><span>За час: <b>${number(p.hour_used)} / ${number(s.hour_limit)}</b>${quotaMeter('Реакции за час',p.hour_used,s.hour_limit)}</span><span>За сутки: <b>${number(p.day_used)} / ${number(p.day_limit||state.reaction_limit_24h||777)}</b>${quotaMeter('Реакции за сутки',p.day_used,p.day_limit||state.reaction_limit_24h||777)}</span><span>Интервал: <b>${number(p.effective_interval)} сек.</b></span></div>${waitUntil?`<p class='notice' role='status'>${p.day_next_available_at===waitUntil?'Суточный лимит попыток реакций.':p.reason==='telegram'?'Обязательная пауза Telegram.':'Ожидание темпа реакций аккаунта.'} Автоматическое продолжение после ${esc(date(waitUntil))}.</p>`:''}${p.adaptive_multiplier>1?`<p class='notice warning'>После FloodWait интервал увеличен в ${number(p.adaptive_multiplier)} раза. Темп будет восстанавливаться ступенями по 15 минут, до ${esc(date(p.adaptive_until))}.</p>`:''}<details><summary>Настроить темп реакций</summary><form id='reaction-pacing-form'><fieldset><div class='pacing-grid'><label class='field'><span>Попыток в минуту</span><input name='minute_limit' type='number' min='1' max='30' required value='${esc(s.minute_limit)}'></label><label class='field'><span>Попыток в час</span><input name='hour_limit' type='number' min='1' max='777' required value='${esc(s.hour_limit)}'></label><label class='field'><span>Интервал, секунд</span><input name='interval_seconds' type='number' min='1' max='300' required value='${esc(s.interval_seconds)}'></label></div><p class='field-hint'>Общие ограничения для всех заданий аккаунта. Это настройки ZAVOD, а не гарантированные безопасные нормы Telegram. Обязательная пауза Telegram и ручные паузы заданий сохраняются.</p><div id='reaction-pacing-error' class='inline-error' role='alert'></div><button type='submit' class='btn primary'>Сохранить темп</button></fieldset></form></details></section>`;
+ return `<section class='card pacing-card'><div class='quota-heading'><strong>Автореакции · аккаунт ${accountSlot}</strong>${button('safety-reactions',enabled?'Выключить':'Включить','light small',`${safetyBlocked()&&state.account_settings_version!==1?'disabled':''} data-enabled='${enabled?'false':'true'}'`)}</div><p><strong>${enabled?'Включены':'Выключены'}</strong> · одна реакция автору за 24 часа.</p><div class='quota-counts'><span>Попыток за минуту: <b>${number(p.minute_used)} / ${number(s.minute_limit)}</b>${quotaMeter('Реакции за минуту',p.minute_used,s.minute_limit)}</span><span>За час: <b>${number(p.hour_used)} / ${number(s.hour_limit)}</b>${quotaMeter('Реакции за час',p.hour_used,s.hour_limit)}</span><span>За сутки: <b>${number(p.day_used)} / ${number(p.day_limit||state.reaction_limit_24h||777)}</b>${quotaMeter('Реакции за сутки',p.day_used,p.day_limit||state.reaction_limit_24h||777)}</span><span>Интервал: <b>${number(p.effective_interval)} сек.</b></span></div>${waitUntil?`<p class='notice' role='status'>${p.day_next_available_at===waitUntil?'Суточный лимит попыток реакций.':p.reason==='telegram'?'Обязательная пауза Telegram.':'Ожидание темпа реакций аккаунта.'} Автоматическое продолжение после ${esc(date(waitUntil))}.</p>`:''}${p.adaptive_multiplier>1?`<p class='notice warning'>После FloodWait интервал увеличен в ${number(p.adaptive_multiplier)} раза. Темп будет восстанавливаться ступенями по 15 минут, до ${esc(date(p.adaptive_until))}.</p>`:''}<details><summary>Настроить темп реакций</summary><form id='reaction-pacing-form'><fieldset><div class='pacing-grid'><label class='field'><span>Попыток в минуту</span><input name='minute_limit' type='number' min='1' max='30' required value='${esc(s.minute_limit)}'></label><label class='field'><span>Попыток в час</span><input name='hour_limit' type='number' min='1' max='777' required value='${esc(s.hour_limit)}'></label><label class='field'><span>Интервал, секунд</span><input name='interval_seconds' type='number' min='1' max='300' required value='${esc(s.interval_seconds)}'></label></div><p class='field-hint'>Общие ограничения для всех заданий аккаунта. Это настройки ZAVOD, а не гарантированные безопасные нормы Telegram. Обязательная пауза Telegram и ручные паузы заданий сохраняются.</p>${state.account_settings_version===1?`<label class='field'><span>Автореакции для выбранных аккаунтов</span><select name='reactions_enabled'><option value='keep'>Не менять включение</option><option value='on'>Включить</option><option value='off'>Выключить</option></select></label>`:''}<div id='reaction-pacing-error' class='inline-error' role='alert'></div><button type='submit' class='btn primary'>${state.account_settings_version===1?'Выбрать аккаунты':'Сохранить темп'}</button></fieldset></form></details></section>`;
 }
 function scheduleDate(stamp,zone){if(!stamp)return '—';try{return new Intl.DateTimeFormat('ru-RU',{timeZone:zone,day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}).format(stamp*1000);}catch{return date(stamp);}}
 function scheduleRow(w={start:'',end:''}){return `<div class='schedule-row'><label class='field'><span>С</span><input type='time' name='window_start' value='${esc(w.start)}' aria-label='Начало интервала'></label><label class='field'><span>До</span><input type='time' name='window_end' value='${esc(w.end)}' aria-label='Конец интервала'></label>${button('schedule-remove','Удалить','light small','','trash')}</div>`;}
@@ -1194,7 +1278,7 @@ function accountPage(){
  return title('УПРАВЛЕНИЕ TELEGRAM','Аккаунты',`${connectedAccounts().length} из ${accountLimit()} подключено. Выбран аккаунт ${accountSlot}.`,button('add-account','Добавить аккаунт','primary',`${connectedAccounts().length>=accountLimit()?'disabled':''}`,'plus'))+(managementOnly()?managementNotice():'')+storagePanel()+accountCards()+panes+(managementOnly()?'':workSchedulePanel()+discoveryPanel()+reactionPacingPanel())+(accountPane==='proxy'?`<section class='card proxy-card' id='proxy-section'>${proxySection()}</section>`:`<div class='account-grid'><section class='card'>${body}</section><aside class='card account-help'><h2>Быстрый доступ</h2>${apiSetupGuide()}<p>Выбранный аккаунт виден в верхней панели. Здесь вы редактируете только его профиль.</p><div class='quick-actions'>${button('go-sources','Добавить чаты','light','','chat')}${button('go-channels','Создать канал','light','','plus')}${button('go-jobs','Открыть задания','light','','jobs')}</div><details><summary>Подключение и хранение</summary><p>Сессии хранятся зашифрованно. Исходный архив tdata и пароли после импорта удаляются. При отключении удаляются сессия и аудитория выбранного аккаунта.</p></details></aside></div>`)+(server?`<div class='footer-logout'>${state.auth_mode==='chatgpt'?`<a class='btn light' href='/signout-with-chatgpt?return_to=%2F' target='_top'>${icon('logout')}Выйти из панели</a>`:button('logout','Выйти из панели','light','','logout')}</div>`:'');
 }
 
-function showDialog(content,login=false){dialogViewer.clear(false);delete dialog.dataset.cleanup;delete dialog.dataset.generation;delete dialog.dataset.task;delete dialog.dataset.chatReport;delete dialog.dataset.bulkToken;dialog.innerHTML=`<div class='dialog-inner'>${content}</div>`;dialog.dataset.login=login?'true':'false';if(!dialog.open)dialog.showModal();}
+function showDialog(content,login=false){dialogViewer.clear(false);delete dialog.dataset.settings;delete dialog.dataset.cleanup;delete dialog.dataset.generation;delete dialog.dataset.task;delete dialog.dataset.chatReport;delete dialog.dataset.bulkToken;dialog.innerHTML=`<div class='dialog-inner'>${content}</div>`;dialog.dataset.login=login?'true':'false';if(!dialog.open)dialog.showModal();}
 function dialogTitle(t){return `<div class='dialog-title'><h2>${t}</h2><button type='button' class='round-btn' data-action='close-dialog' aria-label='Закрыть'>${icon('close')}</button></div>`;}
 function showLogin(){showDialog(`<div class='dialog-title'><h2>Вход в личную панель</h2></div><p>Введите пароль, заданный при запуске сервера.</p><form id='login-form'><label class='field'><span>Пароль панели</span><input name='password' type='password' autocomplete='current-password' required autofocus></label><div id='login-error' class='inline-error' role='alert'></div><button class='btn primary' type='submit'>Войти в панель</button></form>`,true);}
 function addSource(){showDialog(dialogTitle('Добавить чат')+`<p>Укажите группу, к которой есть доступ у подключённого аккаунта.</p><form id='source-form'><label class='field'><span>Ссылка или username группы</span><input name='ref' placeholder='t.me/название_группы' required maxlength='200' autocomplete='off' autocapitalize='off'></label><label class='mode-choice'><input type='radio' name='mode' value='members' checked><span><strong>Участники группы</strong><small>Люди из доступного аккаунту списка участников.</small></span></label><label class='mode-choice'><input type='radio' name='mode' value='authors'><span><strong>Авторы сообщений</strong><small>Авторы из доступной переписки, до 5 000 последних сообщений.</small></span></label><label class='field' style='margin-top:19px'><span>Сколько людей собрать</span><input name='max_users' type='number' inputmode='numeric' min='1' max='5000' value='300' required><small>Начните с небольшой аудитории. Проверка историй запускается в этом же задании.</small></label><div id='source-error' class='inline-error' role='alert'></div><div class='dialog-actions'>${button('close-dialog','Отмена','light')}<button class='btn primary' type='submit'>Добавить чат</button></div></form>`);}
@@ -1255,6 +1339,8 @@ document.addEventListener('click',async e=>{
   if(action==='new-task'){if(online())newMasslookTask();return;}
   if(action==='task-chats'){if(online())await showTaskChats(id,Number(target.dataset.offset)||0);return;}
   if(['task-pause','task-resume','task-cancel'].includes(action)){if(!online())return;await api(`/api/masslook/tasks/${encodeURIComponent(id)}/control`,{method:'POST',body:{action:action.slice(5)}});await sync();return;}
+  if(action?.startsWith('settings-')){await accountSettings.action(action,target);return;}
+  if(action==='safety-reactions'&&state.account_settings_version===1){await accountSettings.open({kind:'reactions',enabled:target.dataset.enabled==='true'});return;}
   if(action?.startsWith('cleanup-')){await chatCleanup.action(action,target);return;}
   if(action?.startsWith('dm-')){await dialogViewer.action(action,id);return;}
   if(action==='generate-profile'){await runProfileGenerator();return;}
@@ -1300,6 +1386,7 @@ document.addEventListener('click',async e=>{
 });
 document.addEventListener('change',async e=>{
  try{
+ if(e.target.dataset?.settingsSlot){accountSettings.change(e.target);return;}
  if(e.target.dataset?.channelGenerate){generateChannelField(e.target);return;}
  if(e.target.id==='dashboard-hour'){const value=Number(e.target.value);if(Number.isInteger(value)&&value>=0&&value<24){dashboardHour=value;render();}return;}
  if(e.target.id==='dashboard-task-picker'){const value=e.target.value;if(value&&!dashboardTasks?.tasks?.some(t=>t.kind+':'+t.id===value)&&value!==dashboardTaskKey)return;dashboardTaskKey=value;dashboardTaskData=null;dashboardUpdated=0;dashboardRequest++;if(value)await loadDashboard(true);else{dashboardLoading=false;render();}return;}
@@ -1315,7 +1402,7 @@ document.addEventListener('change',async e=>{
  if(e.target.id==='source-filter'){source=e.target.value;offset=0;selected.clear();await loadPeople();}
  }catch(err){toast(err.message);}
 });
-document.addEventListener('input',e=>{if(e.target.name==='username'){const form=e.target.closest('form'),result=form?.querySelector('.username-result');if(result){form.dataset.usernameProbe='';result.textContent='';result.dataset.state='';}}if(e.target.closest('#people-add-form'))e.target.closest('form').elements.request_id.value=crypto.randomUUID();if(e.target.id==='people-search'){search=e.target.value;offset=0;clearTimeout(searchTimer);searchTimer=setTimeout(()=>loadPeople().catch(err=>toast(err.message)),300);}if(e.target.closest('.profile-form')){const saved=e.target.closest('form').querySelector('.profile-saved');if(saved)saved.textContent='';}});
+document.addEventListener('input',e=>{if(e.target.id==='settings-account-search'){accountSettings.search(e.target.value);return;}if(e.target.name==='username'){const form=e.target.closest('form'),result=form?.querySelector('.username-result');if(result){form.dataset.usernameProbe='';result.textContent='';result.dataset.state='';}}if(e.target.closest('#people-add-form'))e.target.closest('form').elements.request_id.value=crypto.randomUUID();if(e.target.id==='people-search'){search=e.target.value;offset=0;clearTimeout(searchTimer);searchTimer=setTimeout(()=>loadPeople().catch(err=>toast(err.message)),300);}if(e.target.closest('.profile-form')){const saved=e.target.closest('form').querySelector('.profile-saved');if(saved)saved.textContent='';}});
 document.addEventListener('submit',async e=>{
  if(e.target.id!=='dashboard-task-search-form')return;e.preventDefault();
  dashboardSearch=String(new FormData(e.target).get('search')||'').trim().slice(0,80);dashboardOffset=0;dashboardTaskKey='';dashboardTaskData=null;dashboardUpdated=0;
@@ -1383,6 +1470,7 @@ document.addEventListener('submit',async e=>{
     if(state.discovery_version!==1)throw new Error('Дождитесь обновления бюджета поиска.');
     const values={hour_limit:Number(data.get('hour_limit')),day_limit:Number(data.get('day_limit')),cache_seconds:Number(data.get('cache_seconds'))};
     if(!Object.values(values).every(Number.isInteger)||values.hour_limit<1||values.hour_limit>3000||values.day_limit<values.hour_limit||values.day_limit>10000||values.cache_seconds<0||values.cache_seconds>600)throw new Error('Проверьте лимиты поиска и время кэша.');
+    if(state.account_settings_version===1){await accountSettings.open({kind:'discovery',settings:values});return;}
     const epoch=accountEpoch,slot=accountSlot;form.querySelector('fieldset').disabled=true;submit.textContent='Сохраняем…';
     const result=await api('/api/account/discovery',{method:'POST',body:values});
     if(epoch!==accountEpoch)throw scopeChanged();state.discovery=result.discovery;await sync();toast('Бюджет поиска сохранён для аккаунта '+slot+'.');
@@ -1398,8 +1486,11 @@ document.addEventListener('submit',async e=>{
   }
   if(form.id==='reaction-pacing-form'){
    if(state.reaction_pacing_version!==1)throw new Error('Дождитесь обновления модуля темпа реакций.');
+   const values={minute_limit:Number(data.get('minute_limit')),hour_limit:Number(data.get('hour_limit')),interval_seconds:Number(data.get('interval_seconds'))};
+   if(!Object.values(values).every(Number.isInteger)||values.minute_limit<1||values.minute_limit>30||values.hour_limit<1||values.hour_limit>777||values.interval_seconds<1||values.interval_seconds>300)throw new Error('Проверьте лимиты и интервал реакций.');
+   if(state.account_settings_version===1){const mode=data.get('reactions_enabled');await accountSettings.open({kind:'reactions',settings:values,enabled:mode==='on'?true:mode==='off'?false:null});return;}
    form.querySelector('fieldset').disabled=true;submit.textContent='Сохраняем…';
-   const result=await api('/api/account/safety/reaction-pacing',{method:'POST',body:{minute_limit:Number(data.get('minute_limit')),hour_limit:Number(data.get('hour_limit')),interval_seconds:Number(data.get('interval_seconds'))}});
+   const result=await api('/api/account/safety/reaction-pacing',{method:'POST',body:values});
    state.reaction_pacing=result.reaction_pacing;await sync();toast('Темп реакций сохранён для аккаунта '+accountSlot+'.');
   }
   if(form.id==='masslook-task-form'){
