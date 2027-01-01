@@ -11,7 +11,7 @@ const json=(data,status=200,headers={})=>Response.json(data,{status,headers});
 
 // Run the actual browser script with a small DOM boundary and a controllable clock.
 // No Telegram calls, browser installation, or live credentials are involved.
-async function harness(responder,wakeUrl='',returned=false){
+async function harness(responder,wakeUrl='',returned=false,localStorage){
  let clock=Date.now(),id=0;
  const timers=new Map(),intervals=new Map(),handlers={},requests=[];
  const frames=[],navigations=[];
@@ -23,6 +23,7 @@ async function harness(responder,wakeUrl='',returned=false){
  class ClockDate extends Date{static now(){return clock;}}
  class BrowserFormData extends FormData{constructor(form){super();for(const [name,value] of Object.entries(form?.fields||{}))for(const item of (Array.isArray(value)?value:[value]))this.append(name,item);}}
  const window={scrollTo(){},location:{hash:returned?'#server-started':'',pathname:'/',search:'',replace:url=>navigations.push(url)},history:{replaceState(){}},addEventListener(type,handler){(handlers['window:'+type]??=[]).push(handler);}};
+ if(localStorage)window.localStorage=localStorage;
  const context=vm.createContext({console,document,window,Date:ClockDate,Intl,Set,URL,URLSearchParams,FormData:BrowserFormData,AbortController,crypto:webcrypto,
   fetch:async(path,options)=>{requests.push({path,options});return responder(path,requests.length,options);},
   setTimeout(fn,delay){const next=++id;timers.set(next,{fn,delay,due:clock+delay});return next;},clearTimeout(key){timers.delete(key);},
@@ -2015,4 +2016,27 @@ test('Chat cleanup hides until supported and rejects confirmation after selectin
  await h.clickAction('select-account',{slot:'30'});
  await h.clickAction('cleanup-start',{id:'synthetic-cleanup-request',account:'90001',epoch:'0'});
  assert.equal(writes,0);
+});
+
+test('Seventy-five accounts keep slot 75 selectable with background tasks and remember it on reload',async()=>{
+ const accounts=[1,50,51,75].map(slot=>({slot,user_id:String(90000+slot),name:'Owner '+slot,
+  username:'owner_'+slot,created_at:1,profile_loaded:true}));
+ const memory=new Map([['zavod.active_account','75']]);
+ const h=await harness((path,count,options)=>{
+  const slot=Number(options?.headers?.['X-Story-Account']||1);
+  if(path==='/api/state')return json(zavodTwoState(slot,{max_accounts:75,queue_slots:75,
+   account:accounts.find(account=>account.slot===slot),accounts}));
+  if(path==='/api/account/profile')return json({account:accounts.find(account=>account.slot===slot)});
+  return zavodTwoResponder(path,count,options);
+ },'',false,{getItem:key=>memory.get(key),setItem:(key,value)=>memory.set(key,value)});
+ assert.equal(vm.runInContext('accountSlot',h.context),75);
+ for(const slot of [50,51,75]){
+  await h.clickAction('go-account');await h.changeField('account-picker',String(slot));
+  const html=h.elements['#app'].innerHTML;
+  assert.equal(vm.runInContext('accountSlot',h.context),slot);
+  assert.match(html,/<option value='75'/);assert.doesNotMatch(html,/<option value='76'/);
+  assert.match(html,/data-tab='jobs'/);assert.doesNotMatch(html,/Управление профилями|Задания доступны в слотах 1–30/);
+ }
+ assert.equal(memory.get('zavod.active_account'),'75');
+ await h.changeField('account-picker','76');assert.equal(vm.runInContext('accountSlot',h.context),75);
 });

@@ -34,9 +34,9 @@ def test_legacy_account_and_audience_stay_in_slot_one(tmp_path):
         assert other.one('SELECT COUNT(*) n FROM jobs')['n'] == 0
 
 
-def test_fifty_workspaces_allow_identical_target_and_source_ids(tmp_path):
+def test_seventy_five_workspaces_allow_identical_target_and_source_ids(tmp_path):
     path = tmp_path / 'state.sqlite3'
-    for slot in range(1, 51):
+    for slot in range(1, 76):
         db = AccountDB(path, slot)
         add_account(db, 90000 + slot)
         db.execute('INSERT INTO sources VALUES(?,?,?,?,?,?)',
@@ -44,7 +44,7 @@ def test_fifty_workspaces_allow_identical_target_and_source_ids(tmp_path):
         db.execute('INSERT INTO people(user_id,name,username,peer,created_at) VALUES(?,?,?,?,?)',
                    ('12345', 'Person ' + str(slot), 'test_person', b'synthetic-peer', now()))
         db.execute('INSERT INTO source_people VALUES(?,?)', ('same-source-id', '12345'))
-    for slot in range(1, 51):
+    for slot in range(1, 76):
         db = AccountDB(path, slot)
         assert db.account()['user_id'] == str(90000 + slot)
         assert db.one('SELECT * FROM sources')['max_users'] == slot
@@ -89,10 +89,10 @@ def test_identifiers_are_scoped_without_changing_literals_or_parameters(tmp_path
         "SELECT 'people and jobs', account_2_people.user_id FROM account_2_people")
 
 
-def test_backup_preserves_all_fifty_accounts(tmp_path):
+def test_backup_preserves_all_seventy_five_accounts(tmp_path):
     path, backup = tmp_path / 'state.sqlite3', tmp_path / 'backup.sqlite3'
     root = AccountDB(path)
-    for slot in range(1, 51):
+    for slot in range(1, 76):
         add_account(AccountDB(path, slot), 90000 + slot)
     target = sqlite3.connect(backup)
     try:
@@ -102,7 +102,7 @@ def test_backup_preserves_all_fifty_accounts(tmp_path):
         target.close()
     restored = AccountDB(backup)
     assert restored.account()['user_id'] == '90001'
-    for slot in range(1, 51):
+    for slot in range(1, 76):
         assert AccountDB(backup, slot).account()['user_id'] == str(90000 + slot)
 
 
@@ -123,16 +123,16 @@ def test_isolation_inventory_covers_the_existing_schema():
     assert tables - {'logins', 'login_failures'} <= SCOPED_TABLES
 
 
-@pytest.mark.parametrize('value', [0, 51, -1, True, '2', 1.5, None])
+@pytest.mark.parametrize('value', [0, 76, -1, True, '2', 1.5, None])
 def test_invalid_slots_are_rejected(value):
     with pytest.raises(ValueError):
         account_slot(value)
 
 
-def test_cached_sql_keeps_all_fifty_scopes_distinct_and_never_accepts_boolean_slot():
+def test_cached_sql_keeps_all_seventy_five_scopes_distinct_and_never_accepts_boolean_slot():
     sql="SELECT 'people' AS literal,people.user_id FROM people WHERE user_id=?"
     for _ in range(3):
-        for slot in range(2,51):
+        for slot in range(2,76):
             result=scoped_sql(sql,slot)
             assert result==f"SELECT 'people' AS literal,account_{slot}_people.user_id FROM account_{slot}_people WHERE user_id=?"
     scoped_sql(sql,1)
@@ -271,7 +271,7 @@ async def test_concurrent_contexts_remain_separate(tmp_path):
             return proxy.slot
         finally:
             hub.reset(token)
-    assert await asyncio.gather(*(request(slot) for slot in range(1, 51))) == list(range(1,51))
+    assert await asyncio.gather(*(request(slot) for slot in range(1, 76))) == list(range(1,76))
     assert proxy.slot == 1
     await hub.close()
     assert all(gateway.closed for gateway in hub.gateways.values())
@@ -313,20 +313,50 @@ async def test_existing_hub_adds_new_profile_schemas_only_on_demand(tmp_path):
     path = tmp_path/'sparse.db'
     hub = AccountHub(path, None, Gateway, Worker)
     try:
-        assert len(hub.databases) == 50 and len(hub.workers) == 50
+        assert len(hub.databases) == 75 and len(hub.workers) == 75
         assert not hub.public_accounts()
         with hub.databases[1].connect() as c:
             assert existing_slots(c) == tuple(range(1,31))
-        await asyncio.gather(*(asyncio.to_thread(hub.databases[50].account) for _ in range(3)))
-        add_account(hub.databases[50], 90050)
-        assert [x['slot'] for x in hub.public_accounts()] == [50]
+        await asyncio.gather(*(asyncio.to_thread(hub.databases[75].account) for _ in range(3)))
+        add_account(hub.databases[75], 90075)
+        assert [x['slot'] for x in hub.public_accounts()] == [75]
         with hub.databases[1].connect() as c:
-            assert existing_slots(c) == (*range(1,31),50)
+            assert existing_slots(c) == (*range(1,31),75)
     finally:
         await hub.close()
     reopened = AccountHub(path, None, Gateway, Worker)
     try:
-        assert reopened.databases[50].account()['user_id'] == '90050'
+        assert reopened.databases[75].account()['user_id'] == '90075'
         assert not reopened.databases[31].provisioned
     finally:
         await reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_seventy_five_slots_fit_a_grown_legacy_database_and_round_trip_page_patches(tmp_path):
+    from app.checkpoint_codec import MAX_DATABASE,MAX_WIRE,encode_patch,apply_patch
+    path=tmp_path/'grown.sqlite3'
+    hub=AccountHub(path,None,Gateway,Worker)
+    try:
+        for slot in range(1,51):add_account(hub.databases[slot],90000+slot)
+        root=hub.databases[1]
+        root.execute('INSERT INTO people(user_id,name,username,peer,created_at) VALUES(?,?,?,?,?)',
+                     ('12345','Synthetic','synthetic',b'legacy',now()))
+        root.execute('UPDATE people SET peer=zeroblob(?) WHERE user_id=?',(14*1024*1024,'12345'))
+        def snapshot():
+            target=sqlite3.connect(':memory:')
+            try:
+                with root.connect() as source:source.backup(target)
+                return target.serialize()
+            finally:target.close()
+        before=snapshot()
+        assert len(before)<32*1024*1024
+        for slot in range(51,76):add_account(hub.databases[slot],90000+slot)
+        after=snapshot()
+        assert 32*1024*1024<len(after)<=MAX_DATABASE==48*1024*1024
+        assert MAX_WIRE==16*1024*1024
+        patch=encode_patch(before,after)
+        assert patch is not None and apply_patch(before,patch)==after
+        assert root.one('SELECT length(peer) size FROM people')['size']==14*1024*1024
+        assert hub.databases[75].account()['user_id']=='90075'
+    finally:await hub.close()
