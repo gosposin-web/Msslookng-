@@ -2,8 +2,9 @@ name: Story cloud health
 
 'on':
   schedule:
-    # Offset from the start of the hour; GitHub schedules are best effort.
-    - cron: '2-59/5 * * * *'
+    # GitHub cron is UTC: Moscow is UTC+3. Include 09:00 and 23:00.
+    - cron: '*/5 6-19 * * *'
+    - cron: '0 20 * * *'
   workflow_dispatch:
   push:
     branches: [main]
@@ -28,6 +29,12 @@ jobs:
       - name: Request public health endpoint
         shell: bash
         run: |
+          # Also gate delayed, push and manual runs by the actual Moscow time.
+          moscow_time="$(TZ=Europe/Moscow date +%H%M)"
+          if [[ "$moscow_time" < "0900" || "$moscow_time" > "2300" ]]; then
+            printf 'Outside 09:00-23:00 Moscow work window (%s); no request sent.\n' "$moscow_time"
+            exit 0
+          fi
           set +e
           http_code="$(curl --silent --show-error --connect-timeout 15 --max-time 120 --output /dev/null --write-out '%{http_code}' "$TARGET_URL")"
           curl_exit=$?
