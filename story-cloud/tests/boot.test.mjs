@@ -105,6 +105,139 @@ function zavodTwoResponder(path,count,options){
  return normal(path);
 }
 
+// Selected preference writes use fresh account identities and a separate confirmation.
+function selectedSettingsState(slot=1,extra={}){
+ const accounts=[1,51,75].map(slot=>({slot,user_id:String(90000+slot),name:'Owner '+slot,username:'owner_'+slot,created_at:1,profile_loaded:true}));
+ return zavodTwoState(slot,{accounts,account:accounts.find(a=>a.slot===slot),max_accounts:75,queue_slots:75,
+  account_settings_version:1,discovery_version:1,discovery:{settings:{hour_limit:300,day_limit:2500,cache_seconds:120}},
+  reaction_pacing_version:1,reaction_pacing:{settings:{minute_limit:1,hour_limit:7,interval_seconds:10},day_limit:777,effective_interval:10},
+  account_safety:{blocked:false,reactions_enabled:false},...extra});
+}
+function selectedSettingsResponder(overrides={}){
+ return (path,count,options)=>{
+  if(overrides[path])return overrides[path](options);
+  const slot=Number(options?.headers?.['X-Story-Account']||1);
+  if(path==='/api/state')return json(selectedSettingsState(slot));
+  if(path==='/api/account/profile')return json({account:selectedSettingsState(slot).account});
+  if(path==='/api/accounts/settings')return json({accounts:selectedSettingsState().accounts.map(a=>({...a,blocked:false,reactions_enabled:false})),max_accounts:75});
+  if(path.startsWith('/api/accounts/settings/')){
+   const rows=JSON.parse(options.body).targets;
+   return json({ok:true,applied:rows.length,skipped:0,failed:0,results:rows.map(a=>({...a,status:'applied'}))});
+  }
+  return normal(path);
+ };
+}
+const preferenceWrites=h=>h.requests.filter(r=>r.options?.method==='POST'&&r.path.includes('/settings/'));
+const settingsCheck=(h,slot,checked)=>h.changeElement({dataset:{settingsSlot:String(slot),settingsToken:h.elements['#dialog'].dataset.settings},checked});
+const confirmSettings=h=>h.clickAction('settings-apply',{token:h.elements['#dialog'].dataset.settings});
+
+test('Budget drafts open selection without writing, default to current, and apply only chosen bound identities',async()=>{
+ const h=await harness(selectedSettingsResponder());await h.clickAction('go-account');
+ assert.match(h.elements['#app'].innerHTML,/Выбрать аккаунты/);
+ await h.submitForm('discovery-form',{hour_limit:'125',day_limit:'750',cache_seconds:'90'});
+ assert.equal(preferenceWrites(h).length,0);
+ const html=h.elements['#dialog'].innerHTML;
+ assert.match(html,/125 в час, 750 в сутки/);
+ assert.match(html,/data-settings-slot='1'[^>]*checked/);
+ assert.doesNotMatch(html,/data-settings-slot='75'[^>]*checked/);
+ await settingsCheck(h,1,false);await settingsCheck(h,75,true);
+ vm.runInContext('state.discovery.settings.hour_limit=999',h.context);
+ await confirmSettings(h);
+ const [request]=preferenceWrites(h);assert.equal(preferenceWrites(h).length,1);
+ assert.equal(request.path,'/api/accounts/settings/discovery');
+ assert.deepEqual(JSON.parse(request.options.body),{targets:[{slot:75,user_id:'90075'}],settings:{hour_limit:125,day_limit:750,cache_seconds:90}});
+ assert.equal(request.options.headers['X-CSRF-Token'],'test-csrf');
+ assert.match(h.elements['#dialog'].innerHTML,/Сохранено: 1/);
+});
+
+test('Pacing and enabling can be one write, and protected accounts cannot be selected for enabling',async()=>{
+ const accounts=selectedSettingsState().accounts.map(a=>({...a,blocked:a.slot===51,reactions_enabled:false}));
+ const h=await harness(selectedSettingsResponder({'/api/accounts/settings':()=>json({accounts})}));
+ await h.submitForm('reaction-pacing-form',{minute_limit:'3',hour_limit:'45',interval_seconds:'20',reactions_enabled:'on'});
+ assert.match(h.elements['#dialog'].innerHTML,/Автореакции включатся/);
+ assert.match(h.elements['#dialog'].innerHTML,/data-settings-slot='51'[^>]*disabled/);
+ await h.clickAction('settings-all',{token:h.elements['#dialog'].dataset.settings});
+ await settingsCheck(h,51,true);await confirmSettings(h);
+ const body=JSON.parse(preferenceWrites(h)[0].options.body);
+ assert.deepEqual(body,{targets:[{slot:1,user_id:'90001'},{slot:75,user_id:'90075'}],settings:{minute_limit:3,hour_limit:45,interval_seconds:20},enabled:true});
+});
+
+test('Pacing keeps enable state by default, and explicit off can include protected accounts',async()=>{
+ const h=await harness(selectedSettingsResponder());
+ await h.submitForm('reaction-pacing-form',{minute_limit:'3',hour_limit:'45',interval_seconds:'20',reactions_enabled:'keep'});
+ await confirmSettings(h);
+ assert.equal('enabled' in JSON.parse(preferenceWrites(h)[0].options.body),false);
+ const accounts=selectedSettingsState().accounts.map(a=>({...a,blocked:true,reactions_enabled:true}));
+ const off=await harness(selectedSettingsResponder({'/api/accounts/settings':()=>json({accounts})}));
+ await off.clickAction('safety-reactions',{enabled:'false'});
+ assert.equal(preferenceWrites(off).length,0);
+ await off.clickAction('settings-all',{token:off.elements['#dialog'].dataset.settings});await confirmSettings(off);
+ const body=JSON.parse(preferenceWrites(off)[0].options.body);
+ assert.equal(body.enabled,false);assert.equal(body.targets.length,3);assert.equal('settings' in body,false);
+});
+
+test('Empty selection, cancellation, replaced modals, and stale tokens cannot write preferences',async()=>{
+ const h=await harness(selectedSettingsResponder());
+ const draft={hour_limit:'125',day_limit:'750',cache_seconds:'90'};
+ await h.submitForm('discovery-form',draft);const old=h.elements['#dialog'].dataset.settings;
+ await h.clickAction('settings-none',{token:old});await confirmSettings(h);
+ assert.equal(preferenceWrites(h).length,0);
+ await h.clickAction('close-dialog');await h.clickAction('settings-apply',{token:old});
+ assert.equal(preferenceWrites(h).length,0);
+ await h.submitForm('discovery-form',draft);await h.clickAction('settings-apply',{token:old});
+ assert.equal(preferenceWrites(h).length,0);
+ await h.clickAction('help');await confirmSettings(h);
+ assert.equal(preferenceWrites(h).length,0);
+});
+
+test('Changing active account invalidates a previous selection and never retargets its draft',async()=>{
+ const h=await harness(selectedSettingsResponder());
+ await h.submitForm('discovery-form',{hour_limit:'125',day_limit:'750',cache_seconds:'90'});
+ const token=h.elements['#dialog'].dataset.settings;
+ await h.changeField('account-picker','75');await h.clickAction('settings-apply',{token});
+ assert.equal(preferenceWrites(h).length,0);
+});
+
+test('A closed loading picker stays closed when the fresh account list arrives',async()=>{
+ let release;
+ const h=await harness(selectedSettingsResponder({'/api/accounts/settings':()=>new Promise(resolve=>release=()=>resolve(json({accounts:selectedSettingsState().accounts})))}));
+ const loading=h.clickAction('safety-reactions',{enabled:'true'});await h.settle();
+ await h.clickAction('close-dialog');release();await loading;
+ assert.equal(h.elements['#dialog'].open,false);assert.equal(preferenceWrites(h).length,0);
+});
+
+test('Search preserves explicit selections and account text is escaped',async()=>{
+ const accounts=selectedSettingsState().accounts.map(a=>({...a,name:a.slot===51?'<img src=x onerror=alert(1)>':a.name}));
+ const h=await harness(selectedSettingsResponder({'/api/accounts/settings':()=>json({accounts})}));
+ await h.clickAction('safety-reactions',{enabled:'true'});
+ assert.match(h.elements['#dialog'].innerHTML,/&lt;img src=x/);
+ assert.doesNotMatch(h.elements['#dialog'].innerHTML,/<img src=x/);
+ h.elements['#settings-account-list']={innerHTML:''};h.elements['#settings-selected-count']={textContent:''};
+ await settingsCheck(h,75,true);vm.runInContext("accountSettings.search('75')",h.context);
+ assert.match(h.elements['#settings-account-list'].innerHTML,/data-settings-slot='75'[^>]*checked/);
+ assert.doesNotMatch(h.elements['#settings-account-list'].innerHTML,/data-settings-slot='1'/);
+ assert.equal(h.elements['#settings-selected-count'].textContent,'Выбрано: 2 из 3');
+ await confirmSettings(h);assert.deepEqual(JSON.parse(preferenceWrites(h)[0].options.body).targets.map(a=>a.slot),[1,75]);
+});
+
+test('Pending selected writes prevent duplicates and switching; losing the reply never triggers replay',async()=>{
+ let release;
+ const h=await harness(selectedSettingsResponder({'/api/accounts/settings/reactions':()=>new Promise(resolve=>release=()=>resolve(json({detail:'Storage unavailable'},503)))}));
+ await h.clickAction('safety-reactions',{enabled:'true'});
+ const writing=confirmSettings(h);await h.settle();await confirmSettings(h);await h.changeField('account-picker','75');
+ assert.equal(preferenceWrites(h).length,1);assert.equal(vm.runInContext('accountSlot',h.context),1);
+ release();await writing;assert.match(h.elements['#dialog'].innerHTML,/могла сохраниться/);
+ await confirmSettings(h);assert.equal(preferenceWrites(h).length,1);
+});
+
+test('Partial results name skipped accounts without injecting server text into the modal',async()=>{
+ const h=await harness(selectedSettingsResponder({'/api/accounts/settings/reactions':()=>json({applied:1,skipped:1,failed:0,results:[{slot:1,status:'applied'},{slot:75,status:'skipped',message:'<script>busy</script>'}]})}));
+ await h.clickAction('safety-reactions',{enabled:'true'});await h.clickAction('settings-all',{token:h.elements['#dialog'].dataset.settings});await confirmSettings(h);
+ assert.match(h.elements['#dialog'].innerHTML,/Сохранено: 1. Пропущено: 1/);
+ assert.match(h.elements['#dialog'].innerHTML,/Аккаунт 75: &lt;script&gt;busy/);
+ assert.doesNotMatch(h.elements['#dialog'].innerHTML,/<script>/);
+});
+
 test('ZAVOD 2.1 uses thirty slots and keeps the fifteen-slot backend fallback usable',async()=>{
  const h=await harness(zavodTwoResponder);await h.clickAction('go-account');
  assert.match(h.elements['#app'].innerHTML,/2 из 30 подключено/);assert.match(h.elements['#app'].innerHTML,/<option value='30'/);

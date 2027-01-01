@@ -44,7 +44,7 @@ def test_start_all_recovers_paused_files_even_when_global_gate_is_already_open(s
     assert client.post(SWITCH, json=dict(start, paused=True)).status_code == 409
     assert client.post(SWITCH, json=start, headers={'X-CSRF-Token':'bad'}).status_code == 403
     result = client.post(SWITCH, json=start).json()
-    assert result['job_queues'] == dict(enabled=26, blocked=24, idle=0, review=0, resumable=0)
+    assert result['job_queues'] == dict(enabled=26, blocked=len(slots)-26, idle=0, review=0, resumable=0)
     assert result['revision'] == before['revision'] + 1 and not result['jobs_paused']
     for n, db in slots.items():
         wanted = 'paused' if n > 26 else 'waiting' if n in (2,3) else 'queued'
@@ -309,7 +309,7 @@ async def test_switch_survives_old_schema_migration_and_encrypted_restore(tmp_pa
     await store.close()
 
 
-def test_owner_stop_review_and_races_across_fifty_slots(setup):
+def test_owner_stop_review_and_races_across_all_slots(setup):
     client, root, _, _, _ = setup
     hub = client.app.state.hub
     ids = {}
@@ -333,7 +333,7 @@ def test_owner_stop_review_and_races_across_fifty_slots(setup):
     assert paused['held'] and paused['reason']=='manual'
     assert client.post('/api/safety/pause').json()==paused
     assert client.get('/api/state').json()['fleet_safety']==paused
-    assert len(client.get('/api/safety').json()['accounts'])==50
+    assert len(client.get('/api/safety').json()['accounts'])==75
     assert client.post('/api/account/safety/reactions',json={'enabled':True}).status_code==409
     assert client.post('/api/jobs/'+ids[30]+'/control',json={'action':'resume'}).status_code==409
     assert client.post('/api/masslook/tasks',json={}).status_code==409
@@ -463,3 +463,4 @@ async def test_restore_legacy_encrypted_checkpoint_is_held_before_first_claim(tm
         await store.flush()
         await store.close()
         assert b'SQLite format' not in remote.body and b'synthetic-encrypted-credential' not in remote.body
+
