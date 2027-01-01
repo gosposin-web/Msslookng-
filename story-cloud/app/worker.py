@@ -6,7 +6,7 @@ import time
 
 from telethon.errors import FloodWaitError, FloodPremiumWaitError
 
-from .db import now
+from .db import now, READ_SAVE_RETRY_MAX_SECONDS
 from .telegram import friendly_error, PersonLookupError, TelegramError, ViewNotConfirmedError
 from .snapshot import SnapshotError
 from .account_access import account_error
@@ -33,14 +33,16 @@ READ_QUANTUM_STEPS = 12
 READ_QUANTUM_SECONDS = 3
 STEP_DEADLINE_SECONDS = 45
 READ_SAVE_SECONDS = 45
+READ_SAVE_TOTAL_SECONDS = 120
 
 
 class _ReadClock:
-    """One bounded allowance for all pre-read checkpoints in this worker step."""
+    """Bound each checkpoint and the cumulative wait without spending RPC time."""
     def __init__(self, timer):
         self.timer = timer
-        self.remaining = READ_SAVE_SECONDS
+        self.remaining = READ_SAVE_TOTAL_SECONDS
         self.save_expired = False
+        self.total_expired = False
 
     async def flush(self, storage):
         loop = asyncio.get_running_loop()
@@ -50,13 +52,15 @@ class _ReadClock:
             raise TimeoutError
         # Charge only the actual wait to the checkpoint allowance. The active
         # deadline still covers every RPC and all work between checkpoints.
-        self.timer.reschedule(started + self.remaining)
+        allowance=min(READ_SAVE_SECONDS,self.remaining)
+        self.timer.reschedule(started + allowance)
         try:
             await storage.flush()
         finally:
             elapsed = loop.time() - started
             self.remaining -= elapsed
-            self.save_expired = self.timer.expired() or self.remaining <= 0
+            self.save_expired = self.timer.expired() or elapsed >= allowance
+            self.total_expired = self.save_expired and (allowance<READ_SAVE_SECONDS or self.remaining<=0)
             if not self.timer.expired():
                 self.timer.reschedule(deadline + elapsed)
         if self.save_expired:
@@ -278,13 +282,15 @@ class Worker:
                     code='READ_SAVE_TIMEOUT'
                     status='waiting'
                     reason='storage' if retries<=3 else 'storage_recovery'
-                    message=(f'За {READ_SAVE_SECONDS} секунд сервер не дождался сохранения в облаке. '+
-                             'Поиск продолжится автоматически после ожидания и восстановления сохранения.')
+                    message=((f'Сохранения в облаке за один шаг заняли больше {READ_SAVE_TOTAL_SECONDS} секунд. '
+                              if read_clock.total_expired else
+                              f'За {READ_SAVE_SECONDS} секунд сервер не дождался подтверждения сохранения в облаке. ')+
+                             'Поиск повторится автоматически после короткого ожидания. Подтверждение сохранения обязательно.')
                 else:
                     message=(f'Сервер не успел завершить шаг за {STEP_DEADLINE_SECONDS} секунд. '+
                              ('Повторим автоматически.' if status=='waiting' else 'Попытки исчерпаны.')
                              if expired else friendly_error(exc))
-                next_run=0 if status=='paused' else now()+min(900 if code=='READ_SAVE_TIMEOUT' else 300,15*2**min(retries,6))
+                next_run=0 if status=='paused' else now()+min(READ_SAVE_RETRY_MAX_SECONDS if code=='READ_SAVE_TIMEOUT' else 300,15*2**min(retries,6))
                 self.db.update_job(job_id,status=status,pause_reason=reason,
                                    retries=retries,next_run=next_run,message=message)
                 logging.getLogger('story_cloud.worker').warning(

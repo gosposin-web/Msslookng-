@@ -226,6 +226,61 @@ async def test_cloud_wait_does_not_use_up_the_read_timeout(setup,monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_several_acknowledged_pre_rpc_saves_get_separate_waits(setup,monkeypatch):
+    _,db,gateway,worker,config=setup
+    account(db,config);source(db)
+    jid=db.create_job('masslook',{'phase':'gather'},'source')
+    monkeypatch.setattr('app.worker.READ_SAVE_SECONDS',0.25)
+    monkeypatch.setattr('app.worker.READ_SAVE_TOTAL_SECONDS',1)
+    events=[]
+    class Store:
+        ready=True;restore_generation=0
+        async def flush(self):
+            if RPC_GUARD.get():
+                await asyncio.sleep(0.12)
+                events.append('saved')
+    async def read(*args):
+        # A page may need several helper RPCs. Each reservation still has to
+        # reach the cloud before its own RPC; their sum exceeds one wait limit.
+        for _ in range(3):
+            await RPC_GUARD.get()(1)
+            events.append('read')
+        return Page([],0,True,'Synthetic')
+    worker.storage=Store();gateway.gather=read
+    await tick(db,worker)
+    assert events==['saved','read']*3
+    assert db.job(jid)['retries']==0 and db.job(jid)['query_count']==3
+    assert discovery_state(db)['hour_used']==3
+    assert not gateway.calls and not gateway.reactions
+
+
+@pytest.mark.asyncio
+async def test_total_checkpoint_wait_is_bounded_and_unused_rpc_is_not_sent(setup,monkeypatch):
+    _,db,gateway,worker,config=setup
+    account(db,config);source(db)
+    jid=db.create_job('masslook',{'phase':'gather'},'source')
+    monkeypatch.setattr('app.worker.READ_SAVE_SECONDS',0.1)
+    monkeypatch.setattr('app.worker.READ_SAVE_TOTAL_SECONDS',0.14)
+    reads=[]
+    class Store:
+        ready=True;restore_generation=0
+        async def flush(self):
+            if RPC_GUARD.get():await asyncio.sleep(0.06)
+    async def read(*args):
+        for n in range(3):
+            await RPC_GUARD.get()(1)
+            reads.append(n)
+        pytest.fail('A page with an exhausted total wait must yield before the third RPC')
+    worker.storage=Store();gateway.gather=read
+    await tick(db,worker)
+    row=db.job(jid)
+    assert reads==[0,1] and row['status']=='waiting'
+    assert row['query_count']==2 and discovery_state(db)['hour_used']==2
+    assert 'за один шаг' in row['message']
+    assert not gateway.calls and not gateway.reactions
+
+
+@pytest.mark.asyncio
 async def test_timed_out_read_save_is_bounded_and_keeps_the_chat(setup,monkeypatch,caplog):
     _,db,gateway,worker,config=setup
     account(db,config);source(db)
@@ -246,6 +301,7 @@ async def test_timed_out_read_save_is_bounded_and_keeps_the_chat(setup,monkeypat
         assert row['status']=='waiting'
         assert row['retries']==attempt and row['query_count']==0
         assert 'сохранени' in row['message'] and 'Telegram' not in row['message']
+        assert 0<row['next_run']-now()<=120
     assert row['pause_reason']=='storage_recovery' and not row['report_failed']
     db.recover()
     db.resume_automatic()
@@ -259,6 +315,7 @@ async def test_timed_out_read_save_is_bounded_and_keeps_the_chat(setup,monkeypat
 async def test_all_pre_read_saves_share_one_allowance(monkeypatch):
     from app.worker import _ReadClock
     from types import SimpleNamespace
+    monkeypatch.setattr('app.worker.READ_SAVE_TOTAL_SECONDS',45)
     class Timer:
         deadline=45
         def when(self):return self.deadline
@@ -277,6 +334,27 @@ async def test_all_pre_read_saves_share_one_allowance(monkeypatch):
     with pytest.raises(TimeoutError):
         await step.flush(clock)
     assert step.save_expired
+    assert step.total_expired
+
+
+@pytest.mark.asyncio
+async def test_a_synchronous_checkpoint_cannot_overrun_its_own_wait_limit(monkeypatch):
+    from app.worker import _ReadClock
+    from types import SimpleNamespace
+    class Timer:
+        deadline=45
+        def when(self):return self.deadline
+        def reschedule(self,at):self.deadline=at
+        def expired(self):return False
+    class Clock:
+        current=0
+        def time(self):return self.current
+        async def flush(self):self.current+=46
+    clock=Clock();monkeypatch.setattr('app.worker.asyncio',SimpleNamespace(get_running_loop=lambda:clock))
+    step=_ReadClock(Timer())
+    with pytest.raises(TimeoutError):await step.flush(clock)
+    assert step.save_expired and not step.total_expired
+    assert step.remaining>0
 
 
 @pytest.mark.asyncio
@@ -501,3 +579,38 @@ def test_legacy_read_save_pauses_resume_without_changing_manual_or_uncertain_wor
         db.update_job(jid,status='paused',pause_reason=reason)
         db.resume_automatic()
         assert db.job(jid)['status']=='paused'
+
+
+def test_restart_shortens_only_old_safe_read_checkpoint_waits(setup):
+    _,db,_,_,config=setup;account(db,config);stamp=now()
+    jobs={}
+    cases=[
+        ('gather','masslook','waiting','storage',{'phase':'gather'},False),
+        ('check','masslook','waiting','storage_recovery',{'phase':'check'},False),
+        ('manual','masslook','paused','manual',{'phase':'gather'},False),
+        ('flood','masslook','waiting','flood_wait',{'phase':'gather'},False),
+        ('budget','masslook','waiting','discovery_budget',{'phase':'gather'},False),
+        ('view','masslook','waiting','storage',{'phase':'view'},False),
+        ('unknown','masslook','waiting','storage_recovery',{'phase':'gather','uncertain':{}},False),
+        ('sending','masslook','waiting','storage_recovery',{'phase':'check','sending':{}},False),
+        ('hidden','masslook','waiting','storage_recovery',{'phase':'check'},True),
+        ('other_kind','scan','waiting','storage',{},False),
+        ('short','masslook','waiting','storage',{'phase':'gather'},False),
+    ]
+    # Keep the unrelated budget wait governed by its existing explicit settings.
+    db.execute("INSERT INTO runtime VALUES('discovery_day_limit',2500)")
+    db.execute("INSERT INTO runtime VALUES('telegram_wait_until',?)",(stamp+1800,))
+    for label,kind,status,reason,payload,hidden in cases:
+        jid=db.create_job(kind,payload);jobs[label]=jid
+        db.update_job(jid,status=status,pause_reason=reason,next_run=stamp+(30 if label=='short' else 900))
+        if hidden:db.execute('UPDATE jobs SET hidden=1 WHERE id=?',(jid,))
+    before={label:db.job(jid) for label,jid in jobs.items()}
+    db.recover()
+    for label,jid in jobs.items():
+        after=db.job(jid)
+        if label in ('gather','check'):
+            assert 0<after['next_run']-stamp<=121
+            assert after['status']=='waiting' and after['pause_reason']==before[label]['pause_reason']
+        else:assert after==before[label]
+    assert db.one("SELECT value FROM runtime WHERE key='telegram_wait_until'")['value']==stamp+1800
+    assert db.claim() is None
