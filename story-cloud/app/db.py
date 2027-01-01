@@ -7,6 +7,8 @@ from pathlib import Path
 
 from .policy import VIEW_LIMIT_24H, REACTION_LIMIT_24H, WINDOW_SECONDS
 
+READ_SAVE_RETRY_MAX_SECONDS = 120
+
 
 def now():
     return int(time.time())
@@ -398,6 +400,18 @@ class DB:
             SELECT user_id,'restricted','ACCOUNT_CHECK_REQUIRED','Ранее аккаунт был остановлен. Проверьте восстановление в разделе «Разморозка».'
             FROM account WHERE EXISTS(SELECT 1 FROM jobs WHERE status='paused' AND pause_reason='account')""")
         self.adopt_source_imports()
+        # Older read-checkpoint timeouts backed off for fifteen minutes. Only
+        # shorten those safe read waits; Telegram waits and unknown writes win.
+        stamp=now()
+        self.execute("""UPDATE jobs SET next_run=?,updated_at=?
+            WHERE hidden=0 AND kind='masslook' AND status='waiting'
+            AND pause_reason IN ('storage','storage_recovery') AND next_run>?
+            AND COALESCE(json_extract(payload,'$.phase'),'gather') IN ('gather','check')
+            AND json_type(payload,'$.uncertain') IS NULL
+            AND json_type(payload,'$.sending') IS NULL
+            AND NOT EXISTS(SELECT 1 FROM reaction_tasks r WHERE r.job_id=jobs.id
+                AND r.status IN ('sending','uncertain'))""",
+            (stamp+READ_SAVE_RETRY_MAX_SECONDS,stamp,stamp+READ_SAVE_RETRY_MAX_SECONDS))
         # A wait computed with the former daily default may be stale. Retain
         # actual usage, explicit settings, Telegram deadlines and manual pauses.
         if self.one("""SELECT 1 FROM jobs WHERE hidden=0 AND status='waiting'
