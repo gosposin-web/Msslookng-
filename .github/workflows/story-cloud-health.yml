@@ -27,23 +27,42 @@ jobs:
       TARGET_URL: https://story-cloud-free-gosposin.onrender.com/health
     steps:
       - name: Request public health endpoint
-        shell: bash
+        shell: python
         run: |
-          # Also gate delayed, push and manual runs by the actual Moscow time.
-          moscow_time="$(TZ=Europe/Moscow date +%H%M)"
-          if [[ "$moscow_time" < "0900" || "$moscow_time" > "2300" ]]; then
-            printf 'Outside 09:00-23:00 Moscow work window (%s); no request sent.\n' "$moscow_time"
-            exit 0
-          fi
-          set +e
-          http_code="$(curl --silent --show-error --connect-timeout 15 --max-time 120 --output /dev/null --write-out '%{http_code}' "$TARGET_URL")"
-          curl_exit=$?
-          set -e
-          printf 'Public health request: HTTP %s (curl=%s)\n' "$http_code" "$curl_exit"
-          # Verify setup/manual runs strictly. Routine failures stay in the log
-          # without generating repeated failure notifications during an outage.
-          if [ "$GITHUB_EVENT_NAME" != "schedule" ] && { [ "$curl_exit" -ne 0 ] || [ "$http_code" != "200" ]; }; then
-            exit 1
-          fi
+          import json
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          
+          URL = 'https://story-cloud-free-gosposin.onrender.com/health'
+          
+          def in_window():
+              local = datetime.now(ZoneInfo('Europe/Moscow'))
+              minute = local.hour * 60 + local.minute
+              print('Moscow check time: ' + local.strftime('%H:%M:%S'), flush=True)
+              return 9 * 60 <= minute <= 23 * 60
+          
+          for attempt in range(1, 4):
+              if not in_window():
+                  print('Outside 09:00-23:00 Moscow window; no request sent.', flush=True)
+                  sys.exit(0 if attempt == 1 else 1)
+              try:
+                  request = urllib.request.Request(URL, headers={'Accept': 'application/json'})
+                  with urllib.request.urlopen(request, timeout=40) as response:
+                      payload = json.load(response)
+                      ready = isinstance(payload, dict) and payload.get('service') == 'story-cloud' and payload.get('ready') is True
+                      print(f'Attempt {attempt}: HTTP {response.status}, ready={ready}', flush=True)
+                      if response.status == 200 and ready:
+                          sys.exit(0)
+              except (urllib.error.URLError, OSError, ValueError) as error:
+                  print(f'Attempt {attempt} failed: {type(error).__name__}', flush=True)
+              if attempt < 3:
+                  time.sleep(10)
+          
+          print('Server readiness was not confirmed; marking the check as failed.', flush=True)
+          sys.exit(1)
 
 # GitHub disables public-repo schedules after 60 days without repository activity.
